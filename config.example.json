@@ -1,0 +1,14 @@
+{
+  "bindHost": "127.0.0.1",
+  "port": 0,
+  "maxBodyBytes": 1048576,
+  "actionTimeoutSeconds": 120,
+  "useEdt": true,
+  "cropPadding": 8,
+  "maxImagePixels": 16000000,
+  "allowSaveAs": true,
+  "allowedRoots": [],
+  "cliMode": "server",
+  "startupFile": null,
+  "audit": true
+}
