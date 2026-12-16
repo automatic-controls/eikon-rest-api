@@ -50,6 +50,15 @@ such as opening/closing windows or viewport screenshots.
 
 ## Quick start
 
+### 0. Clone the repository
+
+```bash
+git clone https://github.com/automatic-controls/eikon-rest-api.git
+cd eikon-rest-api
+```
+
+The steps below assume the repository root as the working directory.
+
 ### 1. Start the EIKON-side API
 
 In EIKON:
@@ -118,7 +127,8 @@ Example MCP client entry (stdio):
 ```
 
 If your client launches the process with `cwd` set to `mcp/`, use
-`"args": ["run", "eikon-mcp"]`.
+`"args": ["run", "eikon-mcp"]`. Otherwise, replace
+`C:/path/to/eikon-rest-api` in the example with your clone directory.
 
 The wrapper reads the handshake on each request, so restarting the EIKON-side
 server does not require restarting the MCP process.
