@@ -1,6 +1,6 @@
 {
-  "source": "mbdetails.html",
-  "note": "Generated from the EIKON LogicBuilder script-plugin mbdetails.html. Availability depends on license, application, and control program type.",
+  "source": "EIKON LogicBuilder script-plugin help",
+  "note": "Generated from the EIKON LogicBuilder script-plugin microblock help. Availability depends on license, application, and control program type.",
   "count": 179,
   "microblocks": [
     {

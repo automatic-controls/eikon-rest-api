@@ -13,6 +13,7 @@ import re
 import sys
 from importlib.resources import files
 from typing import Annotated, Any, Literal
+from urllib.parse import urlencode
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
@@ -56,9 +57,10 @@ mcp = MCPServer(
         "for persisted group assignments. Use eikon_move_layout for coordinated "
         "multi-item layout changes. Use "
         "eikon_get_program_netlist for connectivity, "
-        "labels, unresolved endpoints, and derived execution order. Microblocks "
-        "execute sequentially once per scan in dependency order, not "
-        "concurrently. Microblocks accept a unique id or reference name; "
+        "labels, unresolved endpoints, and derived execution order. EIKON "
+        "compiles microblocks into a sequential, once-per-scan order derived "
+        "from dependencies; the netlist order is a derived one-scan view, not "
+        "concurrent execution. Microblocks accept a unique id or reference name; "
         "wires and figures use reference name or list index. Most edits are "
         "one undo step, but edit-order and edit-order group updates are not "
         "recorded in EIKON's undo history. Use eikon_render_png to inspect "
@@ -77,7 +79,16 @@ mcp = MCPServer(
         "may require multiple simulation steps. The static microblock "
         "reference is a lookup aid; /v1/types is authoritative for the current "
         "license and control program. Placement/connection failures return 409 "
-        "when a wire route or coordinate collides. Only the current LogicBuilder "
+        "when a wire route or coordinate collides. Nested logic scopes use "
+        "'root/<custom-ref>[/<embedded-ref>...]' on logic, edit-order, search, "
+        "figure, group, and other scoped tools. Use eikon_find/eikon_replace "
+        "for literal or regex search/replace across microblock properties, "
+        "labels, text figures, and custom inner logic; eikon_replace defaults "
+        "to preview. Use the program settings/new, data, general-properties, "
+        "translations, protocol-mapping, RNET-menu-order, graphic-properties, "
+        "and group/certification tools for broader editing capabilities. "
+        "Permissions and unlock editing are intentionally not exposed yet. "
+        "Only the current LogicBuilder "
         "control program is exposed; controller execution, SiteBuilder/"
         "ViewBuilder operations, and EIKON app-level actions are out of scope. "
         "eikon_save may block while EIKON displays its save dialog. Use "
@@ -88,6 +99,16 @@ mcp = MCPServer(
 )
 
 _client = EikonClient()
+
+LogicScope = Annotated[
+    str,
+    Field(
+        description=(
+            "Logic scope: 'root', 'active', or 'root/<custom-ref>"
+            "[/<embedded-ref>...]' for a custom microblock's inner logic."
+        )
+    ),
+]
 
 _REFERENCE_RESOURCE = files("eikon_mcp").joinpath("data/microblocks.json")
 _REFERENCE = json.loads(_REFERENCE_RESOURCE.read_text(encoding="utf-8"))
@@ -140,7 +161,23 @@ def _text(path: str) -> str:
 
 
 def _scope(scope: str | None) -> str:
-    return encode_scope(scope)
+    try:
+        return encode_scope(scope)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _with_query(path: str, params: dict[str, Any]) -> str:
+    query = {key: value for key, value in params.items() if value is not None}
+    return f"{path}?{urlencode(query)}" if query else path
+
+
+def _scoped_query_path(
+    path: str, scope: str | None, params: dict[str, Any]
+) -> str:
+    query = {key: value for key, value in params.items() if value is not None}
+    base = _scoped_path(path, scope)
+    return f"{base}&{urlencode(query)}" if query else base
 
 
 def _bool(value: bool) -> str:
@@ -166,6 +203,7 @@ def _edit_order_query(
     include_fields: bool,
     include_properties: bool,
     include_items: bool | None = None,
+    scope: str | None = None,
 ) -> str:
     parts = [
         f"includeFields={_bool(include_fields)}",
@@ -173,6 +211,10 @@ def _edit_order_query(
     ]
     if include_items is not None:
         parts.append(f"includeItems={_bool(include_items)}")
+    if scope is not None:
+        normalized = _scope(scope)
+        if normalized != "root":
+            parts.append(f"scope={normalized}")
     return "?" + "&".join(parts)
 
 
@@ -505,13 +547,27 @@ class FigureStyleFields(BaseModel):
     size: int | None = None
     foreground: str | list[int] | None = None
     background: str | list[int] | None = None
+    direction: Literal["normal", "vertical"] | None = None
+    transparent_background: bool | None = Field(
+        default=None, alias="transparentBackground"
+    )
+    glyph_set: str | None = Field(default=None, alias="glyphSet")
+    fill_pattern: str | None = Field(default=None, alias="fillPattern")
+    line_pattern: str | None = Field(default=None, alias="linePattern")
 
 
 class FigureUpdate(FigureStyleFields):
     """Fields accepted by the figure update endpoint."""
 
+    width: int | None = None
+    height: int | None = None
+    radius: int | None = None
+    start_angle: int | None = Field(default=None, alias="startAngle")
+    end_angle: int | None = Field(default=None, alias="endAngle")
+    points: list[Point] | None = None
 
-class FigureSpec(FigureStyleFields):
+
+class FigureSpec(FigureUpdate):
     """A figure to append to the control program."""
 
     type: Literal[
@@ -522,19 +578,76 @@ class FigureSpec(FigureStyleFields):
         "arc",
         "line",
         "polygon",
+        "point",
         "image",
     ]
-    width: int | None = None
-    height: int | None = None
-    radius: int | None = None
-    start_angle: int | None = Field(default=None, alias="startAngle")
-    end_angle: int | None = Field(default=None, alias="endAngle")
-    points: list[Point] | None = None
     data: str | None = Field(
         default=None,
         description="Base64 image bytes, for type=image.",
     )
     name: str | None = None
+
+
+class SelectionItem(BaseModel):
+    """One microblock, wire, label, or figure selected by kind and id."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    kind: Literal["microblock", "wire", "label", "figure"]
+    id: str | int
+    reference_name: str | None = Field(default=None, alias="referenceName")
+
+
+class GroupRegulations(BaseModel):
+    """Certification metadata for a certified group."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    certification_name: str | None = Field(default=None, alias="certificationName")
+    date: str | None = None
+    version: str | None = None
+    url: str | None = None
+    name: str | None = None
+    description: str | None = None
+    type: str | None = None
+
+
+class BulkPropertyUpdate(BaseModel):
+    """One property assignment in a bulk update."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    microblock: str | int
+    property: str
+    value: bool | int | float | str | None = None
+    expected_value: bool | int | float | str | None = Field(
+        default=None, alias="expectedValue"
+    )
+
+
+class RnetScreenOption(BaseModel):
+    """One RNET screen-option selection update."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    microblock: str | int
+    screen: str
+    selected: bool
+    display_name_key: str | None = Field(default=None, alias="displayNameKey")
+
+
+class GraphicPropertyUpdate(BaseModel):
+    """One graphic-property edit, selected by path, gql, or viewBuilderControl."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    path: str | dict[str, str] | None = None
+    gql: str | None = None
+    view_builder_control: str | None = Field(
+        default=None, alias="viewBuilderControl"
+    )
+    selected: bool | None = None
+    comment: str | None = None
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -545,9 +658,7 @@ def eikon_status() -> dict[str, Any]:
 
 @mcp.tool(annotations=READ_ONLY)
 def eikon_list_microblock_types(
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """List the microblock type ids that can be appended to the logic."""
     data = _json("GET", _scoped_path("/v1/types", scope))
@@ -645,10 +756,7 @@ def eikon_get_program(
 
 @mcp.tool(annotations=READ_ONLY)
 def eikon_get_selection(
-    scope: Annotated[
-        Literal["active", "root"],
-        Field(description="Editor-visible active logic, or the root logic page."),
-    ] = "active",
+    scope: LogicScope = "active",
     include_properties: Annotated[
         bool,
         Field(description="Include every selected microblock property (can be large)."),
@@ -673,9 +781,7 @@ def eikon_get_program_netlist(
         Literal["json", "markdown", "ssa"],
         Field(description="json graph, compact Markdown, or one-scan pseudo-code."),
     ] = "json",
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
     include_properties: Annotated[
         bool,
         Field(description="Include every microblock property (can be large)."),
@@ -687,8 +793,9 @@ def eikon_get_program_netlist(
 ) -> dict[str, Any]:
     """Return connectivity, labels, derived execution order, and unresolved endpoints.
 
-    EIKON microblocks execute sequentially once per scan, in dependency order. The
-    `ssa` format renders that single-scan view; it is not control-flow code.
+    EIKON compiles microblocks into a sequential, once-per-scan execution order
+    derived from their dependencies. The netlist order and `ssa` format render a
+    derived one-scan view; they are not control-flow code.
     """
     if summary and format != "json":
         raise ToolError("summary requires format='json'")
@@ -720,12 +827,15 @@ def eikon_get_edit_order(
             )
         ),
     ] = True,
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Return the root control program's edit order and Improved Edit Order fields."""
+    """Return the control program's edit order and Improved Edit Order fields."""
     return _json(
         "GET",
         "/v1/program/edit-order"
-        + _edit_order_query(include_fields, include_properties, include_items),
+        + _edit_order_query(
+            include_fields, include_properties, include_items, scope
+        ),
     )
 
 
@@ -748,12 +858,13 @@ def eikon_set_edit_order(
         bool,
         Field(description="Include every microblock property (can be large)."),
     ] = False,
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Replace the complete root edit order (not recorded in EIKON undo history)."""
+    """Replace the complete edit order (not recorded in EIKON undo history)."""
     return _json(
         "PUT",
         "/v1/program/edit-order"
-        + _edit_order_query(include_fields, include_properties),
+        + _edit_order_query(include_fields, include_properties, scope=scope),
         {"order": order},
     )
 
@@ -777,8 +888,9 @@ def eikon_move_edit_order(
         bool,
         Field(description="Include every microblock property (can be large)."),
     ] = False,
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Move one microblock within the root edit order (not recorded in EIKON undo history)."""
+    """Move one microblock within the edit order (not recorded in EIKON undo history)."""
     if (position is None) == (direction is None):
         raise ToolError("Provide exactly one of position or direction")
     body = _drop_none(
@@ -791,7 +903,7 @@ def eikon_move_edit_order(
     return _json(
         "POST",
         "/v1/program/edit-order/move"
-        + _edit_order_query(include_fields, include_properties),
+        + _edit_order_query(include_fields, include_properties, scope=scope),
         body,
     )
 
@@ -828,9 +940,7 @@ def eikon_set_edit_order_groups(
 
 @mcp.tool(annotations=READ_ONLY)
 def eikon_get_logic(
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
     include_properties: Annotated[
         bool,
         Field(description="Include every microblock property (can be large)."),
@@ -859,9 +969,7 @@ def eikon_get_microblock(
     microblock_id: Annotated[
         str | int, Field(description="Microblock unique id or reference name.")
     ],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Return one microblock with properties and input/output receptacles."""
     return _json(
@@ -875,9 +983,7 @@ def eikon_get_wire(
     wire_id: Annotated[
         str | int, Field(description="Wire reference name or list index.")
     ],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Return one wire with its routed points and bounds."""
     return _json(
@@ -886,14 +992,36 @@ def eikon_get_wire(
     )
 
 
+@mcp.tool(annotations=MUTATING)
+def eikon_update_wire(
+    wire_id: Annotated[str | int, Field(description="Wire reference name or list index.")],
+    points: Annotated[
+        list[Point],
+        Field(
+            description=(
+                "Replacement orthogonal wire path. Must keep the existing start "
+                "and end points and use horizontal/vertical segments."
+            )
+        ),
+    ],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Replace a wire's routed points with a new orthogonal path."""
+    if len(points) < 2:
+        raise ToolError("Provide at least two wire points")
+    return _json(
+        "PATCH",
+        _scoped_path(f"/v1/wires/{quote_id(wire_id)}", scope),
+        {"points": [point.model_dump() for point in points]},
+    )
+
+
 @mcp.tool(annotations=READ_ONLY)
 def eikon_get_figure(
     figure_id: Annotated[
         str | int, Field(description="Figure reference name or list index.")
     ],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Return one figure with its text/style/color fields and bounds."""
     return _json(
@@ -907,9 +1035,7 @@ def eikon_get_label(
     label_id: Annotated[
         str | int, Field(description="Label reference name, display name, or list index.")
     ],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Return one label with its name, connection direction, and bounds."""
     return _json(
@@ -958,9 +1084,7 @@ def eikon_add_microblock(
         dict[str, Any] | None,
         Field(description="Property name to value map, e.g. {'reference name': 'oat'}."),
     ] = None,
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Append a microblock, optionally place it, and set properties in one undo step."""
     merged_properties = dict(properties or {})
@@ -1008,9 +1132,7 @@ def eikon_update_microblock(
             )
         ),
     ] = True,
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Rename, move, or change properties on one microblock."""
     if reference_name is None and x is None and y is None and not properties:
@@ -1041,9 +1163,7 @@ def eikon_update_microblock(
 @mcp.tool(annotations=DESTRUCTIVE)
 def eikon_delete_microblock(
     microblock_id: Annotated[str | int, Field(description="Unique id or reference name.")],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Delete one microblock.
 
@@ -1074,9 +1194,7 @@ def eikon_connect(
         Literal["binary", "analog"] | None,
         Field(description="Optional explicit wire type; defaults to the receptacle type."),
     ] = None,
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Append and route a wire between an output and an input receptacle."""
     body = {
@@ -1091,9 +1209,7 @@ def eikon_connect(
 @mcp.tool(annotations=DESTRUCTIVE)
 def eikon_delete_wire(
     wire_id: Annotated[str | int, Field(description="Wire reference name or list index.")],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Delete one wire."""
     return _json(
@@ -1105,11 +1221,9 @@ def eikon_delete_wire(
 @mcp.tool(annotations=MUTATING)
 def eikon_add_figure(
     figure: FigureSpec,
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Append a text, shape, or image figure to the logic."""
+    """Append a text, shape, point, or image figure to the logic."""
     body = figure.model_dump(by_alias=True, exclude_none=True)
     return _json("POST", _scoped_path("/v1/figures", scope), body)
 
@@ -1121,17 +1235,16 @@ def eikon_update_figure(
         FigureUpdate,
         Field(
             description=(
-                "Fields to update: x, y, text, bold, italic, vertical, size, "
-                "foreground, background."
+                "Fields to update: x, y, text, style, colors, width, height, "
+                "radius, angles, points, patterns, direction, transparentBackground, "
+                "and glyphSet."
             )
         ),
     ],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Update position, text, or colors on one figure."""
-    body = updates.model_dump(by_alias=True, exclude_none=True)
+    """Update geometry, text, style, patterns, or colors on one figure."""
+    body = updates.model_dump(by_alias=True, exclude_unset=True)
     if not body:
         raise ToolError("Provide at least one field to update")
     return _json(
@@ -1144,9 +1257,7 @@ def eikon_update_figure(
 @mcp.tool(annotations=DESTRUCTIVE)
 def eikon_delete_figure(
     figure_id: Annotated[str | int, Field(description="Figure reference name or list index.")],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Delete one figure."""
     return _json(
@@ -1160,12 +1271,14 @@ def eikon_add_label(
     name: Annotated[str, Field(description="Label text.")],
     x: Annotated[int | None, Field(description="Optional x coordinate.")] = None,
     y: Annotated[int | None, Field(description="Optional y coordinate.")] = None,
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    input: Annotated[
+        bool | None,
+        Field(description="True for an input label, false for an output label."),
+    ] = None,
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Append a label to the logic."""
-    body = _drop_none({"name": name, "x": x, "y": y})
+    body = _drop_none({"name": name, "x": x, "y": y, "input": input})
     return _json("POST", _scoped_path("/v1/labels", scope), body)
 
 
@@ -1177,9 +1290,7 @@ def eikon_import_symbol(
     ],
     x: Annotated[int | None, Field(description="Optional x coordinate.")] = None,
     y: Annotated[int | None, Field(description="Optional y coordinate.")] = None,
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Import a .logicsymbol into the current logic, optionally placing it."""
     body = _drop_none({"path": path, "x": x, "y": y})
@@ -1192,14 +1303,16 @@ def eikon_update_label(
     name: Annotated[str | None, Field(description="New label text.")] = None,
     x: Annotated[int | None, Field(description="New x coordinate.")] = None,
     y: Annotated[int | None, Field(description="New y coordinate.")] = None,
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    input: Annotated[
+        bool | None,
+        Field(description="Change input/output direction."),
+    ] = None,
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Rename or move one label."""
-    if name is None and x is None and y is None:
+    """Rename, move, or change direction of one label."""
+    if name is None and x is None and y is None and input is None:
         raise ToolError("Provide at least one field to update")
-    body = _drop_none({"name": name, "x": x, "y": y})
+    body = _drop_none({"name": name, "x": x, "y": y, "input": input})
     return _json(
         "PATCH",
         _scoped_path(f"/v1/labels/{quote_id(label_id)}", scope),
@@ -1210,9 +1323,7 @@ def eikon_update_label(
 @mcp.tool(annotations=DESTRUCTIVE)
 def eikon_delete_label(
     label_id: Annotated[str | int, Field(description="Label reference name or display name.")],
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
 ) -> dict[str, Any]:
     """Delete one label."""
     return _json(
@@ -1223,9 +1334,7 @@ def eikon_delete_label(
 
 @mcp.tool(annotations=READ_ONLY)
 def eikon_render_png(
-    scope: Annotated[
-        Literal["root", "active"], Field(description="root or active logic block")
-    ] = "root",
+    scope: LogicScope = "root",
     crop: Annotated[bool, Field(description="Crop to the content bounds.")] = True,
     transparent: Annotated[
         bool, Field(description="Use a transparent background.")
@@ -1448,6 +1557,885 @@ def eikon_undo() -> dict[str, Any]:
 def eikon_redo() -> dict[str, Any]:
     """Redo the last undone EIKON action."""
     return _json("POST", "/v1/redo")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_program_settings() -> dict[str, Any]:
+    """Return program metadata, permissions flags, versions, icons, and classifications."""
+    return _json("GET", "/v1/program/settings")
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_update_program_settings(
+    description: Annotated[
+        str | None, Field(description="New program description; use '' to clear.")
+    ] = None,
+    alternate_icon: Annotated[
+        str | None,
+        Field(description="Alternate icon imageName, or 'none' to clear it."),
+    ] = None,
+    equipment_classification: Annotated[
+        str | None, Field(description="Equipment classification key, e.g. normal.")
+    ] = None,
+    execution_rate: Annotated[
+        int | None, Field(description="Non-negative execution rate.", ge=0)
+    ] = None,
+    metric: Annotated[
+        bool | None, Field(description="Use metric default value set.")
+    ] = None,
+    use_unitary_naming: Annotated[
+        bool | None, Field(description="Enable unitary naming.")
+    ] = None,
+    suppress_logic_page: Annotated[
+        bool | None, Field(description="Suppress logic page creation.")
+    ] = None,
+) -> dict[str, Any]:
+    """Update program settings; title is read-only through this endpoint."""
+    body = _drop_none(
+        {
+            "description": description,
+            "alternateIcon": alternate_icon,
+            "equipmentClassification": equipment_classification,
+            "executionRate": execution_rate,
+            "metric": metric,
+            "useUnitaryNaming": use_unitary_naming,
+            "suppressLogicPage": suppress_logic_page,
+        }
+    )
+    if not body:
+        raise ToolError("Provide at least one program setting")
+    return _json("PATCH", "/v1/program/settings", body)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def eikon_new_program(
+    description: Annotated[
+        str | None, Field(description="Description for the new program.")
+    ] = None,
+    alternate_icon: Annotated[
+        str | None, Field(description="Alternate icon imageName, or 'none'.")
+    ] = None,
+    equipment_classification: Annotated[
+        str | None, Field(description="Equipment classification key, e.g. normal.")
+    ] = None,
+    execution_rate: Annotated[
+        int | None, Field(description="Non-negative execution rate.", ge=0)
+    ] = None,
+    metric: Annotated[
+        bool | None, Field(description="Use metric default value set.")
+    ] = None,
+    use_unitary_naming: Annotated[
+        bool | None, Field(description="Enable unitary naming.")
+    ] = None,
+    suppress_logic_page: Annotated[
+        bool | None, Field(description="Suppress logic page creation.")
+    ] = None,
+    save_current: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "Save the current document before closing it; omit to save "
+                "unless discard_current is true."
+            )
+        ),
+    ] = None,
+    discard_current: Annotated[
+        bool,
+        Field(description="Discard current modifications instead of saving."),
+    ] = False,
+    make_active: Annotated[
+        bool, Field(description="Must be true; only one document can be active.")
+    ] = True,
+) -> dict[str, Any]:
+    """Create a new control program, closing the active document first."""
+    if not make_active:
+        raise ToolError("make_active must be true")
+    if save_current is True and discard_current:
+        raise ToolError("save_current and discard_current cannot both be true")
+    body: dict[str, Any] = {
+        "discardCurrent": discard_current,
+        "makeActive": True,
+    }
+    if save_current is not None:
+        body["saveCurrent"] = save_current
+    body.update(
+        _drop_none(
+            {
+                "description": description,
+                "alternateIcon": alternate_icon,
+                "equipmentClassification": equipment_classification,
+                "executionRate": execution_rate,
+                "metric": metric,
+                "useUnitaryNaming": use_unitary_naming,
+                "suppressLogicPage": suppress_logic_page,
+            }
+        )
+    )
+    return _json("POST", "/v1/program/new", body)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_microblock_type_properties(
+    type_id: Annotated[str, Field(description="Microblock type id, e.g. bbi.")],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Return live property metadata for a microblock type in this scope."""
+    return _json(
+        "GET",
+        _scoped_path(
+            f"/v1/microblock-types/{quote_id(type_id)}/properties", scope
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_microblock_properties(
+    microblock_id: Annotated[
+        str | int, Field(description="Microblock unique id or reference name.")
+    ],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Return live property metadata and values for one microblock."""
+    return _json(
+        "GET",
+        _scoped_path(
+            f"/v1/microblocks/{quote_id(microblock_id)}/properties", scope
+        ),
+    )
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_bulk_update_properties(
+    updates: Annotated[
+        list[BulkPropertyUpdate] | None,
+        Field(
+            description=(
+                "Per-microblock updates [{microblock, property, value, expectedValue?}]; "
+                "mutually exclusive with microblocks + properties."
+            )
+        ),
+    ] = None,
+    microblocks: Annotated[
+        list[str | int] | None,
+        Field(description="Target microblock ids/reference names for fan-out updates."),
+    ] = None,
+    properties: Annotated[
+        dict[str, Any] | None,
+        Field(description="Property name to value map for each target microblock."),
+    ] = None,
+    atomic: Annotated[
+        bool,
+        Field(description="Validate and roll back all updates if any fails."),
+    ] = True,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Update properties on one or many microblocks in one request."""
+    if updates is not None and (microblocks is not None or properties is not None):
+        raise ToolError("Provide either updates or microblocks + properties")
+    if updates is not None:
+        if not updates:
+            raise ToolError("updates must not be empty")
+        body = {
+            "updates": [item.model_dump(by_alias=True) for item in updates],
+            "atomic": atomic,
+        }
+    else:
+        if not microblocks or not properties:
+            raise ToolError("Provide non-empty microblocks and properties")
+        body = {
+            "microblocks": microblocks,
+            "properties": properties,
+            "atomic": atomic,
+        }
+    return _json("POST", _scoped_path("/v1/properties/bulk", scope), body)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_inner_logic(
+    microblock_id: Annotated[
+        str | int, Field(description="Custom microblock unique id or reference name.")
+    ],
+    include_properties: Annotated[
+        bool, Field(description="Include every microblock property (can be large).")
+    ] = False,
+    limit: Annotated[
+        int | None, Field(description="Maximum microblocks to return.", ge=1)
+    ] = None,
+    offset: Annotated[
+        int, Field(description="Microblock offset for paging.", ge=0)
+    ] = 0,
+    summary: Annotated[
+        bool, Field(description="Return counts/bounds only, without item arrays.")
+    ] = False,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Return the inner logic of a custom microblock."""
+    path = _scoped_path(
+        f"/v1/microblocks/{quote_id(microblock_id)}/logic", scope
+    )
+    path += f"&includeProperties={_bool(include_properties)}"
+    path += _pagination_query(limit, offset, summary)
+    return _json("GET", path)
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_refresh_microblock(
+    microblock_id: Annotated[
+        str | int, Field(description="Custom microblock unique id or reference name.")
+    ],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Refresh a custom microblock's shape and receptacles from its inner logic."""
+    return _json(
+        "POST",
+        _scoped_path(
+            f"/v1/microblocks/{quote_id(microblock_id)}/refresh", scope
+        ),
+        {},
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_figure_order(scope: LogicScope = "root") -> dict[str, Any]:
+    """Return the figure paint order (back to front) for a logic scope."""
+    return _json("GET", _scoped_path("/v1/figures/order", scope))
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_figure_order(
+    order: Annotated[
+        list[str | int] | None,
+        Field(description="Complete figure reference-name or 0-based index order; mutually exclusive with figure/action."),
+    ] = None,
+    figure: Annotated[
+        str | int | None, Field(description="Figure reference name or list index.")
+    ] = None,
+    action: Annotated[
+        Literal["front", "forward", "backward", "back"] | None,
+        Field(description="Relative paint-order move for one figure."),
+    ] = None,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Reorder figures by complete order or move one figure by action."""
+    if order is not None and (figure is not None or action is not None):
+        raise ToolError("Provide either order or figure + action, not both")
+    if order is not None:
+        body: dict[str, Any] = {"order": order}
+    else:
+        if figure is None or action is None:
+            raise ToolError("Provide order, or both figure and action")
+        body = {"figure": figure, "action": action}
+    return _json("PUT", _scoped_path("/v1/figures/order", scope), body)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_find(
+    query: Annotated[str, Field(description="Literal text or regular expression to find.")],
+    regex: Annotated[
+        bool, Field(description="Treat query as a Java regular expression.")
+    ] = False,
+    case_sensitive: Annotated[
+        bool, Field(description="Match case sensitively.")
+    ] = False,
+    whole_text: Annotated[
+        bool, Field(description="Require the pattern to match the whole value.")
+    ] = False,
+    include_nested: Annotated[
+        bool, Field(description="Search inside custom microblocks.")
+    ] = True,
+    include_microblocks: Annotated[
+        bool, Field(description="Search microblock properties.")
+    ] = True,
+    include_labels: Annotated[
+        bool, Field(description="Search label names.")
+    ] = True,
+    include_text_figures: Annotated[
+        bool, Field(description="Search text figure text.")
+    ] = True,
+    limit: Annotated[
+        int | None, Field(description="Maximum matches to return.", ge=1)
+    ] = None,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Find text in microblock properties, labels, and text figures."""
+    if not query:
+        raise ToolError("query must not be empty")
+    body: dict[str, Any] = {
+        "query": query,
+        "regex": regex,
+        "caseSensitive": case_sensitive,
+        "wholeText": whole_text,
+        "includeNested": include_nested,
+        "includeMicroblocks": include_microblocks,
+        "includeLabels": include_labels,
+        "includeTextFigures": include_text_figures,
+    }
+    if limit is not None:
+        body["limit"] = limit
+    return _json("POST", _scoped_path("/v1/find", scope), body)
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_replace(
+    query: Annotated[str, Field(description="Literal text or regular expression to replace.")],
+    replacement: Annotated[
+        str, Field(description="Replacement text; regex mode supports $1 group references.")
+    ],
+    regex: Annotated[
+        bool, Field(description="Treat query and replacement as regex.")
+    ] = False,
+    case_sensitive: Annotated[
+        bool, Field(description="Match case sensitively.")
+    ] = False,
+    whole_text: Annotated[
+        bool, Field(description="Require the pattern to match the whole value.")
+    ] = False,
+    include_nested: Annotated[
+        bool, Field(description="Include custom microblock inner logic.")
+    ] = True,
+    include_microblocks: Annotated[
+        bool, Field(description="Replace across microblock properties.")
+    ] = True,
+    include_labels: Annotated[
+        bool, Field(description="Replace across label names.")
+    ] = True,
+    include_text_figures: Annotated[
+        bool, Field(description="Replace across text figure text.")
+    ] = True,
+    apply: Annotated[
+        bool, Field(description="Apply changes; false returns a preview.")
+    ] = False,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Preview or apply replacements across logic text with rollback on failure."""
+    if not query:
+        raise ToolError("query must not be empty")
+    body: dict[str, Any] = {
+        "query": query,
+        "replacement": replacement,
+        "regex": regex,
+        "caseSensitive": case_sensitive,
+        "wholeText": whole_text,
+        "includeNested": include_nested,
+        "includeMicroblocks": include_microblocks,
+        "includeLabels": include_labels,
+        "includeTextFigures": include_text_figures,
+        "apply": apply,
+    }
+    return _json("POST", _scoped_path("/v1/replace", scope), body)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_rnet_menu_order() -> dict[str, Any]:
+    """Return RNET menu order, tag text, enabled screens, and screen options."""
+    return _json("GET", "/v1/program/rnet-menu-order")
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_rnet_menu_order(
+    order: Annotated[
+        list[str | int] | None,
+        Field(description="Complete RNET menu order as microblock ids or reference names."),
+    ] = None,
+    show_first_value_for_10_seconds: Annotated[
+        bool | None, Field(description="Show the first value for 10 seconds.")
+    ] = None,
+    screen_options: Annotated[
+        list[RnetScreenOption] | None,
+        Field(description="RNET screen option selection updates."),
+    ] = None,
+) -> dict[str, Any]:
+    """Update RNET menu order, show-first timing, or screen options."""
+    body: dict[str, Any] = {}
+    if order is not None:
+        body["order"] = order
+    if show_first_value_for_10_seconds is not None:
+        body["showFirstValueFor10Seconds"] = show_first_value_for_10_seconds
+    if screen_options is not None:
+        body["screenOptions"] = [
+            option.model_dump(by_alias=True, exclude_none=True)
+            for option in screen_options
+        ]
+    if not body:
+        raise ToolError("Provide order, showFirstValueFor10Seconds, or screenOptions")
+    return _json("PUT", "/v1/program/rnet-menu-order", body)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def eikon_export_symbol(
+    path: Annotated[
+        str, Field(description="Destination .logicsymbol path visible to the EIKON process.")
+    ],
+    overwrite: Annotated[
+        bool, Field(description="Overwrite an existing destination file.")
+    ] = False,
+    include_preview_image: Annotated[
+        bool, Field(description="Include the preview image in the symbol.")
+    ] = True,
+    selected_only: Annotated[
+        bool, Field(description="Export only the current selection (with groups).")
+    ] = False,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Export logic to a .logicsymbol file."""
+    return _json(
+        "POST",
+        _scoped_path("/v1/symbols/export", scope),
+        {
+            "path": path,
+            "overwrite": overwrite,
+            "includePreviewImage": include_preview_image,
+            "selectedOnly": selected_only,
+        },
+    )
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_duplicate_logic(
+    items: Annotated[
+        list[SelectionItem] | None,
+        Field(description="Items to duplicate; mutually exclusive with selected_only/all_items."),
+    ] = None,
+    selected_only: Annotated[
+        bool, Field(description="Duplicate the current selection (with groups).")
+    ] = False,
+    all_items: Annotated[
+        bool, Field(description="Duplicate all items in the scope.")
+    ] = False,
+    x: Annotated[int | None, Field(description="Optional destination x coordinate.")] = None,
+    y: Annotated[int | None, Field(description="Optional destination y coordinate.")] = None,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Duplicate selected/all logic via symbol export and import."""
+    selectors = int(items is not None) + int(selected_only) + int(all_items)
+    if selectors != 1:
+        raise ToolError("Provide exactly one of items, selected_only, or all_items")
+    body: dict[str, Any] = {}
+    if items is not None:
+        if not items:
+            raise ToolError("items must not be empty")
+        body["items"] = [
+            item.model_dump(by_alias=True, exclude_none=True) for item in items
+        ]
+    elif selected_only:
+        body["selectedOnly"] = True
+    else:
+        body["all"] = True
+    if x is not None:
+        body["x"] = x
+    if y is not None:
+        body["y"] = y
+    return _json("POST", _scoped_path("/v1/logic/duplicate", scope), body)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def eikon_delete_logic_items(
+    items: Annotated[
+        list[SelectionItem], Field(description="Items to delete in one action.")
+    ],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Delete multiple microblocks, wires, labels, or figures in one action."""
+    if not items:
+        raise ToolError("Provide at least one item to delete")
+    return _json(
+        "POST",
+        _scoped_path("/v1/logic/delete", scope),
+        {
+            "items": [
+                item.model_dump(by_alias=True, exclude_none=True) for item in items
+            ]
+        },
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_list_program_data() -> dict[str, Any]:
+    """List names of data blobs stored in the control program."""
+    return _json("GET", "/v1/program/data")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_program_data(
+    name: Annotated[str, Field(description="Stored program data name.")],
+) -> dict[str, Any]:
+    """Return one program data blob as base64."""
+    return _json("GET", f"/v1/program/data/{quote_id(name)}")
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_program_data(
+    name: Annotated[str, Field(description="Stored program data name.")],
+    data: Annotated[str, Field(description="Base64-encoded data bytes.")],
+) -> dict[str, Any]:
+    """Create or replace a program data blob from base64 bytes."""
+    return _json(
+        "PUT", f"/v1/program/data/{quote_id(name)}", {"data": data}
+    )
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def eikon_delete_program_data(
+    name: Annotated[str, Field(description="Stored program data name.")],
+) -> dict[str, Any]:
+    """Delete a program data blob."""
+    return _json("DELETE", f"/v1/program/data/{quote_id(name)}")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_general_properties() -> dict[str, Any]:
+    """Return all sorted general properties of the program."""
+    return _json("GET", "/v1/program/general-properties")
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_general_properties(
+    properties: Annotated[
+        dict[str, Any],
+        Field(description="General property key/value map; null deletes a property."),
+    ],
+) -> dict[str, Any]:
+    """Set or clear one or more general properties."""
+    if not properties:
+        raise ToolError("properties must not be empty")
+    return _json(
+        "PUT", "/v1/program/general-properties", {"properties": properties}
+    )
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def eikon_delete_general_property(
+    key: Annotated[str, Field(description="General property key to remove.")],
+) -> dict[str, Any]:
+    """Remove one general property."""
+    if not key:
+        raise ToolError("key must not be empty")
+    return _json(
+        "DELETE", f"/v1/program/general-properties/{quote_id(key)}"
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_list_translations() -> dict[str, Any]:
+    """List locales that have program translations."""
+    return _json("GET", "/v1/program/translations")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_translations(
+    locale: Annotated[str, Field(description="Locale such as fr or en-US.")],
+) -> dict[str, Any]:
+    """Return translation key/value pairs for a locale."""
+    return _json("GET", f"/v1/program/translations/{quote_id(locale)}")
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_translations(
+    locale: Annotated[str, Field(description="Locale such as fr or en-US.")],
+    translations: Annotated[
+        dict[str, str], Field(description="Translation key/value map for the locale.")
+    ],
+) -> dict[str, Any]:
+    """Create or replace translations for one locale."""
+    if not translations:
+        raise ToolError("translations must not be empty")
+    return _json(
+        "PUT",
+        f"/v1/program/translations/{quote_id(locale)}",
+        {"translations": translations},
+    )
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def eikon_delete_translations(
+    locale: Annotated[str, Field(description="Locale to remove.")],
+) -> dict[str, Any]:
+    """Delete translations for one locale."""
+    return _json("DELETE", f"/v1/program/translations/{quote_id(locale)}")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_program_protocol_mapping(
+    option: Annotated[
+        Literal["program id", "self doc string"],
+        Field(description="LON program-level mapping target."),
+    ],
+    properties: Annotated[
+        list[str] | None, Field(description="Optional property subset to read.")
+    ] = None,
+) -> dict[str, Any]:
+    """Read program-level LON protocol mapping properties."""
+    params: dict[str, Any] = {"protocol": "lon", "option": option}
+    if properties:
+        params["properties"] = ",".join(properties)
+    return _json("GET", _with_query("/v1/program/protocol-mapping", params))
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_program_protocol_mapping(
+    option: Annotated[
+        Literal["program id", "self doc string"],
+        Field(description="LON program-level mapping target."),
+    ],
+    properties: Annotated[
+        dict[str, Any], Field(description="Protocol property name to value map.")
+    ],
+) -> dict[str, Any]:
+    """Update program-level LON protocol mapping properties."""
+    if not properties:
+        raise ToolError("properties must not be empty")
+    return _json(
+        "PATCH",
+        _with_query(
+            "/v1/program/protocol-mapping",
+            {"protocol": "lon", "option": option},
+        ),
+        {"properties": properties},
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_microblock_protocol_mapping(
+    microblock_id: Annotated[
+        str | int, Field(description="Microblock unique id or reference name.")
+    ],
+    protocol: Annotated[
+        Literal["n2", "modbus", "lon"],
+        Field(description="Protocol mapping to read."),
+    ],
+    index: Annotated[
+        str | int | None, Field(description="Optional LON SNVT index.")
+    ] = None,
+    properties: Annotated[
+        list[str] | None, Field(description="Optional property subset to read.")
+    ] = None,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Read a microblock's N2, Modbus, or LON protocol mapping."""
+    params: dict[str, Any] = {"protocol": protocol, "index": index}
+    if properties:
+        params["properties"] = ",".join(properties)
+    path = _scoped_query_path(
+        f"/v1/microblocks/{quote_id(microblock_id)}/protocol-mapping",
+        scope,
+        params,
+    )
+    return _json("GET", path)
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_microblock_protocol_mapping(
+    microblock_id: Annotated[
+        str | int, Field(description="Microblock unique id or reference name.")
+    ],
+    protocol: Annotated[
+        Literal["n2", "modbus", "lon"],
+        Field(description="Protocol mapping to update."),
+    ],
+    properties: Annotated[
+        dict[str, Any], Field(description="Protocol property name to value map.")
+    ],
+    index: Annotated[
+        str | int | None, Field(description="Optional LON SNVT index.")
+    ] = None,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Update a microblock's N2, Modbus, or LON protocol mapping."""
+    if not properties:
+        raise ToolError("properties must not be empty")
+    params: dict[str, Any] = {"protocol": protocol, "index": index}
+    path = _scoped_query_path(
+        f"/v1/microblocks/{quote_id(microblock_id)}/protocol-mapping",
+        scope,
+        params,
+    )
+    return _json("PATCH", path, {"properties": properties})
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_groups(scope: LogicScope = "root") -> dict[str, Any]:
+    """Return regular/certified groups in a logic scope."""
+    return _json("GET", _scoped_path("/v1/groups", scope))
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_create_group(
+    items: Annotated[
+        list[SelectionItem], Field(description="Items to group.")
+    ],
+    group_type: Annotated[
+        Literal["regular", "certified"], Field(description="Group type.")
+    ] = "regular",
+    regulations: Annotated[
+        GroupRegulations | None,
+        Field(description="Certification metadata for a certified group."),
+    ] = None,
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Create a regular or certified group from selected items."""
+    if not items:
+        raise ToolError("Provide at least one item to group")
+    if regulations is not None and group_type != "certified":
+        raise ToolError("regulations are only valid for certified groups")
+    body: dict[str, Any] = {
+        "type": group_type,
+        "items": [
+            item.model_dump(by_alias=True, exclude_none=True) for item in items
+        ],
+    }
+    if regulations is not None:
+        body["regulations"] = regulations.model_dump(
+            by_alias=True, exclude_none=True
+        )
+    return _json("POST", _scoped_path("/v1/groups", scope), body)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def eikon_ungroup(
+    items: Annotated[
+        list[SelectionItem], Field(description="Items whose groups should be removed.")
+    ],
+    group_type: Annotated[
+        Literal["regular", "certified", "all"],
+        Field(description="Group type to remove."),
+    ] = "regular",
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Remove regular, certified, or all groups intersecting selected items."""
+    if not items:
+        raise ToolError("Provide at least one item to ungroup")
+    return _json(
+        "POST",
+        _scoped_path("/v1/groups/ungroup", scope),
+        {
+            "type": group_type,
+            "items": [
+                item.model_dump(by_alias=True, exclude_none=True) for item in items
+            ],
+        },
+    )
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_update_certified_group(
+    items: Annotated[
+        list[SelectionItem], Field(description="Items intersecting one certified group.")
+    ],
+    regulations: Annotated[
+        GroupRegulations, Field(description="Replacement certification metadata.")
+    ],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Replace certification metadata on one certified group."""
+    if not items:
+        raise ToolError("Provide at least one item")
+    return _json(
+        "PATCH",
+        _scoped_path("/v1/groups/certified", scope),
+        {
+            "items": [
+                item.model_dump(by_alias=True, exclude_none=True) for item in items
+            ],
+            "regulations": regulations.model_dump(
+                by_alias=True, exclude_none=True
+            ),
+        },
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_program_graphic_properties() -> dict[str, Any]:
+    """Return program-level graphic properties and comments."""
+    return _json("GET", "/v1/program/graphic-properties")
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_program_graphic_properties(
+    comments: Annotated[
+        str | None, Field(description="Program graphic comments; null clears them.")
+    ],
+) -> dict[str, Any]:
+    """Set or clear program-level graphic comments."""
+    return _json(
+        "PATCH", "/v1/program/graphic-properties", {"comments": comments}
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def eikon_get_microblock_graphic_properties(
+    microblock_id: Annotated[
+        str | int, Field(description="Microblock unique id or reference name.")
+    ],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Return editable graphic properties for a microblock."""
+    return _json(
+        "GET",
+        _scoped_path(
+            f"/v1/microblocks/{quote_id(microblock_id)}/graphic-properties",
+            scope,
+        ),
+    )
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_microblock_graphic_properties(
+    microblock_id: Annotated[
+        str | int, Field(description="Microblock unique id or reference name.")
+    ],
+    properties: Annotated[
+        list[GraphicPropertyUpdate],
+        Field(description="Graphic property updates selected by path, gql, or viewBuilderControl."),
+    ],
+    scope: LogicScope = "root",
+) -> dict[str, Any]:
+    """Update selected/comment flags on a microblock's graphic properties."""
+    if not properties:
+        raise ToolError("properties must not be empty")
+    return _json(
+        "PATCH",
+        _scoped_path(
+            f"/v1/microblocks/{quote_id(microblock_id)}/graphic-properties",
+            scope,
+        ),
+        {
+            "properties": [
+                item.model_dump(by_alias=True, exclude_unset=True)
+                for item in properties
+            ]
+        },
+    )
+
+
+@mcp.tool(annotations=MUTATING)
+def eikon_set_selection(
+    items: Annotated[
+        list[SelectionItem] | None,
+        Field(description="Items to highlight in EIKON; mutually exclusive with clear."),
+    ] = None,
+    clear: Annotated[
+        bool, Field(description="Clear the current EIKON selection.")
+    ] = False,
+    include_properties: Annotated[
+        bool, Field(description="Include every selected microblock property.")
+    ] = False,
+    scope: LogicScope = "active",
+) -> dict[str, Any]:
+    """Change or clear the EIKON editor selection and return the new state."""
+    if clear:
+        if items:
+            raise ToolError("Provide either clear or items, not both")
+        body: dict[str, Any] = {"clear": True}
+    else:
+        if not items:
+            raise ToolError("Provide items or clear=true")
+        body = {
+            "items": [
+                item.model_dump(by_alias=True, exclude_none=True) for item in items
+            ]
+        }
+    body["includeProperties"] = include_properties
+    return _json("POST", _scoped_path("/v1/selection", scope), body)
 
 
 def main() -> None:

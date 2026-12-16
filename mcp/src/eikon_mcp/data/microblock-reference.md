@@ -1,9 +1,9 @@
 # EIKON microblock reference
 
-Generated from the EIKON LogicBuilder script-plugin reference (`mbdetails.html`).
+Generated from the EIKON LogicBuilder script-plugin microblock reference.
 Use these type IDs with `POST /v1/microblocks` (REST) or `eikon_add_microblock` (MCP).
 
-Property names are the lower-case external names accepted by `Microblock.setPropertyValue()`; use `eikon_get_microblock` on an existing microblock to see its current values.
+Property names are the lower-case external names accepted by EIKON when setting microblock properties; use `eikon_get_microblock` on an existing microblock to see its current values.
 
 Availability depends on the EIKON license, application, and control program type. The API's `/v1/types` endpoint is authoritative for the current program.
 

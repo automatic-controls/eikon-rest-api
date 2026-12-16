@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Build the EIKON microblock reference from the installed EIKON help file.
 
-Source (EIKON 11.0.002):
-  resources/logicbuilder/plugins/script/help/content/mbdetails.html
-
 The generated Markdown is for humans/AI agents; the JSON is consumed by the
 MCP wrapper's eikon_get_microblock_reference tool.
 
@@ -91,17 +88,16 @@ def md_cell(value: str) -> str:
     return re.sub(r"\s+", " ", str(value)).replace("|", r"\|").strip()
 
 
-def build_markdown(entries: list[dict], source: Path) -> str:
+def build_markdown(entries: list[dict]) -> str:
     lines = [
         "# EIKON microblock reference",
         "",
-        "Generated from the EIKON LogicBuilder script-plugin reference "
-        f"({md_code(source.name)}).",
+        "Generated from the EIKON LogicBuilder script-plugin microblock reference.",
         "Use these type IDs with `POST /v1/microblocks` (REST) or "
         "`eikon_add_microblock` (MCP).",
         "",
-        "Property names are the lower-case external names accepted by "
-        "`Microblock.setPropertyValue()`; use `eikon_get_microblock` on an "
+        "Property names are the lower-case external names accepted by EIKON "
+        "when setting microblock properties; use `eikon_get_microblock` on an "
         "existing microblock to see its current values.",
         "",
         "Availability depends on the EIKON license, application, and control "
@@ -144,7 +140,7 @@ def main() -> None:
         "--help-html",
         type=Path,
         required=True,
-        help="Path to EIKON's script-plugin mbdetails.html help file.",
+        help="Path to the installed EIKON LogicBuilder script-plugin microblock help HTML.",
     )
     parser.add_argument("--docs", type=Path, default=DEFAULT_DOCS)
     parser.add_argument("--json", type=Path, default=DEFAULT_JSON)
@@ -168,10 +164,10 @@ def main() -> None:
     args.json.write_text(
         json.dumps(
             {
-                "source": args.help_html.name,
+                "source": "EIKON LogicBuilder script-plugin help",
                 "note": (
                     "Generated from the EIKON LogicBuilder script-plugin "
-                    "mbdetails.html. Availability depends on license, "
+                    "microblock help. Availability depends on license, "
                     "application, and control program type."
                 ),
                 "count": len(entries),
@@ -182,9 +178,9 @@ def main() -> None:
         + "\n",
         encoding="utf-8",
     )
-    args.docs.write_text(build_markdown(entries, args.help_html), encoding="utf-8")
+    args.docs.write_text(build_markdown(entries), encoding="utf-8")
     args.package_md.parent.mkdir(parents=True, exist_ok=True)
-    args.package_md.write_text(build_markdown(entries, args.help_html), encoding="utf-8")
+    args.package_md.write_text(build_markdown(entries), encoding="utf-8")
     print(f"Wrote {len(entries)} microblocks to {args.docs}")
     print(f"Wrote {args.package_md}")
     print(f"Wrote {args.json}")

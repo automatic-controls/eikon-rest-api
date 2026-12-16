@@ -125,7 +125,12 @@ class EikonClient:
         return self._handshake_path or default_handshake_path()
 
     def _discover(self) -> tuple[str, str]:
-        if self._base_url and self._token:
+        if self._base_url or self._token:
+            if not (self._base_url and self._token):
+                raise EikonApiError(
+                    "Set both EIKON_API_URL and EIKON_API_TOKEN, or neither; "
+                    "partial overrides would mix discovery sources."
+                )
             return self._base_url.rstrip("/"), self._token
 
         path = self._handshake()
@@ -172,6 +177,11 @@ class EikonClient:
                 headers=headers,
                 timeout=self._timeout if timeout is None else timeout,
             )
+        except httpx.TimeoutException as exc:
+            raise EikonApiError(
+                f"Timed out waiting for the EIKON API at {base_url}: {exc}. "
+                "The action may still complete; check state before retrying."
+            ) from exc
         except httpx.HTTPError as exc:
             raise EikonApiError(
                 f"Could not reach the EIKON API at {base_url}: {exc}. "
@@ -206,13 +216,26 @@ class EikonClient:
 
 
 def quote_id(value: str) -> str:
-    return quote(str(value), safe="")
+    text = str(value)
+    if text == ".":
+        return "%2E"
+    if text == "..":
+        return "%2E%2E"
+    return quote(text, safe="")
 
 
 def encode_scope(scope: str | None) -> str:
-    value = str(scope or "").strip().lower()
-    if value in ("", "root"):
+    value = str(scope or "").strip()
+    if not value or value.lower() == "root":
         return "root"
-    if value == "active":
+    if value.lower() == "active":
         return "active"
-    raise ValueError(f"scope must be 'root' or 'active', got {scope!r}")
+    parts = value.split("/")
+    if parts[0].strip().lower() != "root" or len(parts) < 2 or any(
+        not part.strip() for part in parts[1:]
+    ):
+        raise ValueError(
+            "scope must be 'root', 'active', or 'root/<microblock-id>"
+            f"[/<embedded-microblock-id>...]', got {scope!r}"
+        )
+    return "root/" + "/".join(quote(part.strip(), safe="") for part in parts[1:])

@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Convert the EIKON OCL language help page to Markdown.
 
-Source:
-  EIKON help page logicbuilder/25367.htm
-
 Run with BeautifulSoup available:
   uv run --with beautifulsoup4 python tools/build_ocl_reference.py --help-html <path>
 """
@@ -61,7 +58,7 @@ EXITPROG
 
 SAMPLE_MARKDOWN = f"""### Sample program
 
-Transcribed from the EIKON help screenshot:
+Transcribed from the EIKON OCL help example:
 
 ```ocl
 {SAMPLE_OCL.rstrip()}
@@ -71,8 +68,8 @@ Transcribed from the EIKON help screenshot:
 section. `EVERY...DO` is a programming structure, `MIN` is a function, and
 `EXITPROG` ends execution.
 
-**EIKON 11.0.002 note:** the screenshot shows quoted descriptions after the
-`AINPUT`/`AOUTPUT` names. The OCL compiler in this build treats each quoted
+**EIKON 11.0.002 note:** the EIKON help example shows quoted descriptions after
+the `AINPUT`/`AOUTPUT` names. The OCL compiler in this build treats each quoted
 string as another declaration name, producing extra inputs/outputs. For this
 build, use comma-separated names and put descriptions in the property editor
 or a `PAR`/`VAR` declaration:
@@ -266,7 +263,7 @@ def convert(help_file: Path) -> str:
     text = text.replace(sample_marker, SAMPLE_MARKDOWN.strip())
     header = (
         "# EIKON OCL reference\n\n"
-        f"Converted from `{help_file.name}`. OCL is the Operator's Control "
+        "Converted from the EIKON OCL help. OCL is the Operator's Control "
         "Language microblock: it defines its own inputs, outputs, parameters, "
         "and execution sequence.\n\n"
         "Use this with `eikon_add_microblock(type=\"ocl\")` and set the OCL "
@@ -283,7 +280,7 @@ def main() -> None:
         "--help-html",
         type=Path,
         required=True,
-        help="Path to EIKON's LogicBuilder OCL help page (25367.htm).",
+        help="Path to the installed EIKON LogicBuilder OCL help page.",
     )
     parser.add_argument("--docs", type=Path, default=DEFAULT_DOCS)
     parser.add_argument("--package-md", type=Path, default=DEFAULT_PACKAGE_MD)

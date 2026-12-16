@@ -11,27 +11,42 @@ A loopback REST API hosted inside EIKON LogicBuilder, plus a thin MCP server so
 AI agents can inspect and edit the control program that is open in EIKON.
 
 Validated against **EIKON 11.0.002** (Temurin 21, Groovy 3.0.17,
-`logicbuilder-api-addon-1.12.0`).
+LogicBuilder API add-on 1.12.0).
 
 ## What works
 
 - Read status, type catalog, program, logic, microblocks, wires, figures, labels
-- Read the current editor selection and best-effort property-editor target
-- Read/reorder the root edit order, including Improved Edit Order fields and groups
+- Read/update program settings and create new programs; read/save program data
+  blobs, general properties, translations, and LON protocol mappings
+- Read the current editor selection and best-effort property-editor target;
+  set or clear the selection
+- Inspect live microblock-type/microblock property metadata and run atomic
+  bulk property updates
+- Read/reorder root or nested custom-logic edit order, including Improved Edit
+  Order fields and groups
 - Read a derived program netlist: nets, labels, pins, nested custom logic,
   unresolved endpoints, and one-scan execution order (`json`, `markdown`, `ssa`)
 - Append microblocks, place them, edit properties/reference names, delete them
-- Append and route wires between input/output receptacles
-- Add/update/delete text, shape, and image figures; add/rename/delete labels
+- Search and replace text (literal or regex) across microblock properties,
+  labels, text figures, and custom inner logic
+- Append and route wires, and replace a wire's orthogonal path
+- Add/update/delete text, shape, point, and image figures (including patterns,
+  text direction/transparency/glyph set, geometry updates, and figure order);
+  add/rename/move/delete labels and set label direction
+- Inspect/edit custom microblock inner logic, refresh custom shapes, export
+  symbols, duplicate logic, and delete multiple items in one action
+- Inspect/update RNET menu order and screen options; inspect/edit graphic
+  properties; create/remove regular and certified groups
 - Render the current logic to a cropped PNG
 - Validate, save/save-as, undo, redo
 - Run EIKON's simulator: compile, set sample values, step/run/stop/settings/end
 - MCP stdio wrapper with typed tools; PNG returned as MCP image content
 - Token-authenticated, loopback-only transport with per-request audit log
 
-Not covered: other EIKON apps (SiteBuilder, ViewBuilder, EquipmentBuilder),
-WebCTRL server data, arbitrary Groovy execution, and EIKON UI-only operations
-such as opening/closing windows or viewport screenshots.
+Not covered yet: permission changes and control-program lock/unlock editing
+(intentionally deferred), other EIKON apps (SiteBuilder, ViewBuilder,
+EquipmentBuilder), WebCTRL server data, arbitrary Groovy execution, and EIKON
+UI-only operations such as opening/closing windows or viewport screenshots.
 
 ## Files
 
@@ -145,9 +160,9 @@ server does not require restarting the MCP process.
 | `actionTimeoutSeconds` | `120` | EIKON action timeout |
 | `useEdt` | `true` | Marshal mutations to the Swing EDT |
 | `cropPadding` | `8` | PNG crop padding |
-| `maxImagePixels` | `16000000` | Hard pre-render source cap (also enforced when `crop=false`); oversized content returns `400 image_too_large` |
+| `maxImagePixels` | `16000000` | Hard pre-render page pixel cap (also enforced when `crop=false`); oversized content returns `400 image_too_large` |
 | `allowSaveAs` | `true` | Allow `POST /v1/save` with a path |
-| `allowedRoots` | `[]` | Optional filesystem roots allowed for `startupFile`, program open, save-as, and symbol import; empty means unrestricted |
+| `allowedRoots` | `[]` | Optional filesystem roots allowed for `startupFile`, program open, save-as, symbol import, and symbol export; empty means unrestricted |
 | `cliMode` | `server` | `server` blocks in `--script` mode; `oneshot` returns |
 | `startupFile` | `null` | Optional control-program path opened at startup; useful for CLI tests |
 | `audit` | `true` | Append JSONL request audit; `audit.jsonl` and `server.log` rotate at 5 MiB |
@@ -164,37 +179,71 @@ The server rejects non-loopback connections, browser `Origin` headers, and
 unexpected `Host` headers. The `Authorization` scheme is matched
 case-insensitively.
 
+Scoped endpoints accept `scope=root`, `scope=active`, or
+`scope=root/<custom-ref>[/<embedded-ref>...]` for a custom microblock's inner
+logic. `root` is the default unless noted; `/v1/selection` defaults to `active`
+in the server (the MCP wrapper defaults selection to `active` and other scoped
+tools to `root`).
+
 | Method | Path | Meaning |
 |---|---|---|
 | GET | `/health` | Unauthenticated liveness |
 | GET | `/v1/status` | Mode, active file, counts, undo/redo state |
-| GET | `/v1/types?scope=root\|active` | Microblock type ids |
+| GET | `/v1/types?scope=...` | Microblock type ids allowed in the scope |
+| GET/PATCH/PUT | `/v1/program/settings` | Program metadata/settings; `title` is read-only |
+| POST | `/v1/program/new` | Create a new program, closing the active document (`saveCurrent`/`discardCurrent`, initial settings) |
 | GET | `/v1/program/documents` | Open/active documents and modified state |
 | POST | `/v1/program/open` | Open one file, closing the active document first (saves it if modified) |
 | POST | `/v1/program/close` | Close the active document (saves it if modified by default, or discard) |
 | GET | `/v1/program?includeProperties=false&limit=&offset=&summary=` | Program + root logic; paging/summary |
-| GET | `/v1/logic?scope=root\|active&includeProperties=false&limit=&offset=&summary=` | Logic snapshot; paging/summary |
-| GET | `/v1/selection?scope=active\|root&includeProperties=false` | Current highlighted items, union bounds, and property-editor target |
-| GET | `/v1/program/netlist?format=json\|markdown\|ssa&scope=root\|active&includeProperties=false&summary=false` | Connectivity graph, labels, execution order, unresolved endpoints |
-| GET | `/v1/program/edit-order?includeFields=true&includeProperties=false&includeItems=true` | Root edit order and Improved Edit Order fields |
+| GET | `/v1/program/data` | List program data blob names |
+| GET/PUT/POST/DELETE | `/v1/program/data/{name}` | Read/write/delete a base64 data blob |
+| GET/PUT/PATCH | `/v1/program/general-properties` | Read or set/clear general properties (null clears) |
+| GET/POST/PUT/DELETE | `/v1/program/general-properties/{key}` | Read/set/delete one general property |
+| GET | `/v1/program/translations` | List locales with translations |
+| GET/PUT/POST/DELETE | `/v1/program/translations/{locale}` | Read/save/delete locale translations |
+| GET/PATCH/PUT | `/v1/program/protocol-mapping?protocol=lon&option=program%20id\|self%20doc%20string` | Program-level LON mapping |
+| GET/PUT/POST | `/v1/program/rnet-menu-order` | RNET menu order, show-first timing, and screen options |
+| GET/PATCH/PUT | `/v1/program/graphic-properties` | Program graphic comments/properties |
+| GET/POST | `/v1/groups` | Read groups or create regular/certified group |
+| POST | `/v1/groups/ungroup` | Remove regular/certified/all groups intersecting items |
+| PATCH/PUT | `/v1/groups/certified` | Replace regulations on one certified group |
+| GET | `/v1/logic?scope=...&includeProperties=false&limit=&offset=&summary=` | Logic snapshot; paging/summary |
+| POST | `/v1/logic/delete` | Delete selected items in one action |
+| POST | `/v1/logic/duplicate` | Duplicate items/selection/all logic via `.logicsymbol` |
+| GET/POST | `/v1/selection?scope=...&includeProperties=false` | Read, set, or clear editor selection and property-editor target |
+| POST | `/v1/find` | Literal/regex search across microblock properties, labels, text figures, custom inner logic |
+| POST | `/v1/replace` | Preview or apply literal/regex replacements with validation/rollback |
+| GET | `/v1/program/netlist?format=json\|markdown\|ssa&scope=...&includeProperties=false&summary=false` | Connectivity graph, labels, execution order, unresolved endpoints |
+| GET | `/v1/program/edit-order?includeFields=true&includeProperties=false&includeItems=true&scope=...` | Edit order and Improved Edit Order fields |
 | PUT/POST | `/v1/program/edit-order` | Replace the complete ordered microblock list |
 | POST | `/v1/program/edit-order/move` | Move one microblock by position or direction |
 | POST | `/v1/layout/move` | Move multiple blocks/figures/labels in one action, staging labels |
 | GET | `/v1/program/edit-order/groups` | Persisted Improved Edit Order groups |
 | PUT/POST | `/v1/program/edit-order/groups` | Replace group assignments |
+| GET | `/v1/microblock-types/{typeId}/properties?scope=...` | Live property metadata for a microblock type |
 | GET | `/v1/microblocks/{id}` | One microblock with properties/receptacles |
+| GET | `/v1/microblocks/{id}/properties` | Live property metadata/values for one microblock |
+| GET | `/v1/microblocks/{id}/logic` | Inner logic of a custom microblock |
+| POST | `/v1/microblocks/{id}/refresh` | Refresh a custom microblock's shape/receptacles |
+| GET/PATCH/PUT | `/v1/microblocks/{id}/graphic-properties` | Read/update microblock graphic properties |
+| GET/PATCH/PUT | `/v1/microblocks/{id}/protocol-mapping?protocol=n2\|modbus\|lon` | Microblock protocol mapping |
 | POST | `/v1/microblocks` | `{type,x?,y?,referenceName?,properties?}` append/place/configure |
 | PATCH | `/v1/microblocks/{id}` | `{referenceName,x,y,rerouteWires,properties}` |
 | DELETE | `/v1/microblocks/{id}` | Delete |
+| POST | `/v1/properties/bulk` | Atomic/non-atomic bulk property updates (`updates` or `microblocks`+`properties`) |
 | POST | `/v1/wires` | `{from:{microblock,receptacle},to:{...},wireType?}` |
-| GET/DELETE | `/v1/wires/{id}` | Read/delete a wire |
-| POST | `/v1/figures` | `{type,x?,y?,...}` add text/shape/image |
-| GET/PATCH/DELETE | `/v1/figures/{id}` | Read/update/delete a figure |
+| GET/PATCH/PUT/DELETE | `/v1/wires/{id}` | Read/update orthogonal path/delete a wire |
+| GET/PUT/POST | `/v1/figures/order?scope=...` | Read figure paint order or reorder/move figures |
+| POST | `/v1/figures?scope=...` | `{type,x?,y?,...}` add text/shape/point/image figure |
+| GET/PATCH/PUT/DELETE | `/v1/figures/{id}` | Read/update geometry/style/patterns/delete a figure |
 | POST | `/v1/symbols` | `{path,x?,y?}` import a `.logicsymbol` |
-| POST | `/v1/labels` | `{name,x?,y?}` add label (name required) |
-| GET/PATCH/DELETE | `/v1/labels/{id}` | Read/rename/move/delete a label |
-| GET | `/v1/image?scope=root&crop=true&transparent=true&maxWidth=1200` | PNG |
+| POST | `/v1/symbols/export` | `{path,overwrite?,includePreviewImage?,selectedOnly?}` export a `.logicsymbol` |
+| POST | `/v1/labels` | `{name,x?,y?,input?}` add label (name required) |
+| GET/PATCH/PUT/DELETE | `/v1/labels/{id}` | Read/rename/move/input direction/delete a label |
+| GET | `/v1/image?scope=...&crop=true&transparent=true&maxWidth=1200` | PNG |
 | GET | `/v1/errors` | Validation errors/warnings |
+| GET/POST | `/v1/validate` | Same validation rules/errors (POST accepts `{fatalOnly?}`) |
 | GET | `/v1/simulation` | Simulation state, simulated time, output values |
 | POST | `/v1/simulation/start` | `{stepEveryMs,oneStepMs,communicationsOk,startTime,autoStart}` |
 | POST | `/v1/simulation/values` | Set sample values: `{microblock,property,value}` or `{values:[...]}` |
@@ -209,9 +258,9 @@ case-insensitively.
 
 Microblock ids are the numeric `uniqueId` or the reference name. Reference
 names are case-insensitive, stored lower-case by EIKON, and unique; they are
-1-40 characters, start with a letter, and use only letters, digits, `_`, or `-`.
-Wires, figures, and labels use their reference names (numeric list index is
-also accepted; labels also accept their display name).
+1-40 characters, cannot start with a digit, and use only letters, digits, `_`,
+or `-`. Wires, figures, and labels use their reference names (numeric list
+index is also accepted; labels also accept their display name).
 
 ### Examples
 
@@ -266,15 +315,36 @@ OCL example (`ocl.json`):
 
 `eikon_status`, `eikon_list_microblock_types`, `eikon_list_documents`,
 `eikon_open_program`, `eikon_close_program`, `eikon_get_program`,
-`eikon_get_program_netlist`, `eikon_get_selection`, `eikon_get_logic`,
+`eikon_get_program_settings`, `eikon_update_program_settings`,
+`eikon_new_program`, `eikon_get_program_netlist`, `eikon_get_selection`,
+`eikon_set_selection`, `eikon_get_logic`, `eikon_get_inner_logic`,
+`eikon_refresh_microblock`, `eikon_get_microblock_type_properties`,
+`eikon_get_microblock_properties`, `eikon_bulk_update_properties`,
 `eikon_get_edit_order`, `eikon_set_edit_order`, `eikon_move_edit_order`,
 `eikon_get_edit_order_groups`, `eikon_set_edit_order_groups`, `eikon_move_layout`,
-`eikon_get_microblock`, `eikon_get_wire`, `eikon_get_figure`, `eikon_get_label`,
+`eikon_get_microblock`, `eikon_get_wire`, `eikon_update_wire`,
+`eikon_get_figure`, `eikon_get_label`, `eikon_get_figure_order`,
+`eikon_set_figure_order`, `eikon_find`, `eikon_replace`,
 `eikon_add_microblock`, `eikon_update_microblock`,
 `eikon_delete_microblock`, `eikon_connect`,
 `eikon_delete_wire`, `eikon_add_figure`, `eikon_update_figure`,
-`eikon_delete_figure`, `eikon_import_symbol`, `eikon_add_label`,
-`eikon_update_label`, `eikon_delete_label`, `eikon_render_png`, `eikon_save`,
+`eikon_delete_figure`, `eikon_import_symbol`, `eikon_export_symbol`,
+`eikon_duplicate_logic`, `eikon_delete_logic_items`, `eikon_add_label`,
+`eikon_update_label`, `eikon_delete_label`, `eikon_get_rnet_menu_order`,
+`eikon_set_rnet_menu_order`, `eikon_get_groups`, `eikon_create_group`,
+`eikon_ungroup`, `eikon_update_certified_group`,
+`eikon_get_program_graphic_properties`, `eikon_set_program_graphic_properties`,
+`eikon_get_microblock_graphic_properties`,
+`eikon_set_microblock_graphic_properties`,
+`eikon_list_program_data`, `eikon_get_program_data`,
+`eikon_set_program_data`, `eikon_delete_program_data`,
+`eikon_get_general_properties`, `eikon_set_general_properties`,
+`eikon_delete_general_property`, `eikon_list_translations`,
+`eikon_get_translations`, `eikon_set_translations`,
+`eikon_delete_translations`, `eikon_get_program_protocol_mapping`,
+`eikon_set_program_protocol_mapping`,
+`eikon_get_microblock_protocol_mapping`,
+`eikon_set_microblock_protocol_mapping`, `eikon_render_png`, `eikon_save`,
 `eikon_validate`, `eikon_simulation_status`, `eikon_simulation_start`,
 `eikon_simulation_set_values`, `eikon_simulation_step`, `eikon_simulation_run`,
 `eikon_simulation_stop`, `eikon_simulation_end`, `eikon_simulation_settings`,
@@ -299,9 +369,10 @@ communications, and the simulation start time (`start_time` ISO-8601 or
 `start_time_millis` epoch milliseconds).
 
 `eikon_get_microblock_reference` searches a static reference generated from
-EIKON 11.0.002's script-plugin `mbdetails.html` (179 type IDs, names, and
-property names). Omit the query to list all types, or pass `bbi` / `BACnet
-Binary Input` for one entry. Partial searches return `total`, `count`, `offset`,
+the EIKON 11.0.002 LogicBuilder script-plugin microblock help (179 type IDs,
+names, and property names). Omit the query to list all types, or pass `bbi` /
+`BACnet Binary Input` for one entry. Partial searches return `total`, `count`,
+`offset`,
 `limit`, and `truncated`; use `limit`/`offset` to page. The full Markdown is
 also exposed as the MCP resource `eikon://microblock-reference`. `/v1/types`
 remains authoritative for the currently open program/license.
@@ -309,7 +380,7 @@ remains authoritative for the currently open program/license.
 `eikon_get_ocl_reference` searches the converted OCL language guide. The full
 Markdown is exposed as `eikon://ocl-reference`. Use `query="functions"` or
 `query="IF...THEN"` for a section, or `full=true` for the entire document.
-The guide includes the help screenshot's sample program. In EIKON 11.0.002,
+The guide includes the EIKON help sample program. In EIKON 11.0.002,
 quoted descriptions after `AINPUT`/`AOUTPUT` are parsed as additional
 declaration names, so use comma-separated names and set descriptions
 separately.
@@ -318,8 +389,8 @@ Regenerate the references after an EIKON upgrade by passing the installed
 EIKON help files explicitly (no local install path is hardcoded):
 
 ```bash
-python tools/build_microblock_reference.py --help-html <path/to/mbdetails.html>
-uv run --with beautifulsoup4 python tools/build_ocl_reference.py --help-html <path/to/25367.htm>
+python tools/build_microblock_reference.py --help-html <path/to/microblock-help.html>
+uv run --with beautifulsoup4 python tools/build_ocl_reference.py --help-html <path/to/ocl-help.htm>
 ```
 
 The generators write both `docs/` and the bundled copies in
@@ -330,6 +401,13 @@ The generators write both `docs/` and the bundled copies in
 `eikon_render_png` returns an MCP image content block. Mutating/delete tools
 carry MCP behavioral annotations; clients may prompt for destructive calls.
 
+`eikon_get_rnet_menu_order` / `eikon_set_rnet_menu_order` expose EIKON's RNET
+sensor-menu configuration: the display order of RNET-capable microblocks (for
+example `asvi`/`bsvi`), whether the first value shows for 10 seconds, and which
+home/info/diagnostics/maintenance/alarm screen options are selected. This is a
+display menu order, not the control program's execution order; changing it does
+not change scan/execution order.
+
 ## Tests
 
 The MCP wrapper has a standard-library `unittest` suite:
@@ -339,18 +417,24 @@ cd mcp
 .venv\Scripts\python -m unittest discover -s tests -v
 ```
 
-The live EIKON edit-order test is opt-in because it launches EIKON in CLI mode:
+The live EIKON tests are opt-in because they launch EIKON in CLI mode:
 
 ```powershell
 $env:EIKON_EXE = "C:\path\to\WebCTRL\EIKON.exe"
 .venv\Scripts\python -m unittest tests.test_live_edit_order -v
 ```
 
-It creates a temporary EIKON API home and exercises microblocks, wiring, labels,
-figures, edit-order/groups, layout moves, save/open/close, and shutdown. It does
-not modify a user control program. One assertion intentionally opens a corrupt
-`.equipment` file; EIKON may display an “Invalid file” dialog during that test
-while the API verifies the failure and restores the previous document.
+They create temporary EIKON API homes and exercise microblocks, wiring and wire
+point edits, labels, all figure types with patterns/geometry/order, edit-order/
+groups, layout moves, save/open/close/new, program settings, property metadata
+and bulk updates, literal/regex find and replace, program data/general
+properties/translations, custom inner logic, symbol export/import/duplication/
+delete, RNET menu order, regular/certified groups, graphic properties,
+selection, validation fallback, image rendering, protocol-mapping error paths,
+and shutdown. They do not modify a user control program. One assertion
+intentionally opens a corrupt `.equipment` file; EIKON may display an “Invalid
+file” dialog during that test while the API verifies the failure and restores
+the previous document.
 
 ## Agent/LLM usage notes
 
@@ -377,17 +461,38 @@ semantics, see `docs/api-internals.md` or the `eikon://api-internals` resource.
   found, it falls back to the single focused selection and marks the result
   inferred.
 - Use `/v1/program/netlist` to reason about connectivity and execution order.
-  Microblocks execute **sequentially, once per scan**, in dependency order; the
-  `ssa` format is a one-scan view, not control-flow code. `unresolved` lists wire
-  endpoints that did not attach to a pin, label, or T-junction.
+  EIKON compiles microblocks into a **sequential, once-per-scan** execution
+  order derived from their dependencies; `executionOrder` is the API's derived
+  topological order (cycles produce a warning and partial order), and `ssa` is
+  a one-scan view, not control-flow code. `unresolved` lists wire endpoints
+  that did not attach to a pin, label, or T-junction.
+- Scoped tools accept `root`, `active`, or
+  `root/<custom-ref>[/<embedded-ref>...]` for nested custom logic. Inner logic
+  has its own edit order, figures, groups, and searchable text.
 - Microblocks can be addressed by unique id or reference name. Wires and
-  figures use reference name or list index. Most successful edits are one undo
-  step; edit-order and edit-order group updates are not recorded in EIKON's
-  undo history.
+  figures use reference name or list index. Most model edits are one undo step;
+  edit-order, edit-order-group, figure-order, and direct figure-geometry updates
+  (rectangle/ellipse bounds, arc geometry, line/polygon points, image size)
+  update the modified flag without adding an undo memento. Undo coverage for
+  program metadata/data operations is also not uniform; snapshot state first
+  when you need manual rollback.
 - Moving a microblock with `eikon_update_microblock` reroutes attached wires by
   default; pass `reroute_wires=false` only for a deliberate raw move. Labels are
   not moved automatically; use `eikon_update_label`. Figures and labels are
-  moved/edited with `eikon_update_figure` and `eikon_update_label`.
+  moved/edited with `eikon_update_figure` and `eikon_update_label`. Wire path
+  edits via `eikon_update_wire` must keep the existing start/end points and use
+  horizontal/vertical segments.
+- Use `eikon_find` / `eikon_replace` for literal or regex search/replace across
+  microblock properties, labels, text figures, and custom inner logic
+  (`include_nested=true` by default). `eikon_replace` previews unless
+  `apply=true`; regex replacement supports `$1` groups; validation failures
+  (duplicate reference names, invalid label names, invalid regex/replacement)
+  leave the program unchanged.
+- Program title updates are not supported through settings; read `title` from
+  `eikon_get_program_settings`. `suppress_logic_page` requires EIKON's
+  permissions marker and may return `409 permissions_unavailable`.
+- Permission edits and control-program lock/unlock are intentionally deferred
+  and not exposed by the API or MCP tools yet.
 - Placement and wire-route collisions return `409`; reposition the item or pick
   another route.
 - Deleting a microblock removes its connections but can leave attached wires as
@@ -408,41 +513,46 @@ semantics, see `docs/api-internals.md` or the `eikon://api-internals` resource.
 ## Design notes / constraints
 
 - **One undo step per API call, with edit-order exceptions.** The script uses
-  `LogicBuilderExtensionLord -> ControlProgramManager -> ControlProgramReference.runAction`
-  so EIKON creates and closes a fresh undo scope around each request. EIKON's
-  public edit-order and edit-order-group setters update the modified flag
-  without adding an undo memento, so `/v1/undo` does not revert them.
+  EIKON's internal action/undo API so EIKON creates and closes a fresh undo
+  scope around each request. EIKON's public edit-order and edit-order-group
+  setters, direct figure-order list updates, and direct figure-geometry
+  mutations update the modified flag without adding an undo memento, so
+  `/v1/undo` does not revert them. Undo coverage for program settings/data,
+  general properties, translations, protocol mappings, RNET menu order, and
+  graphic properties is also not uniform; take a snapshot before relying on
+  undo for those changes.
 - **Simulation is separate from editing.** `POST /v1/simulation/start` uses
-  EIKON's `SimulationService`/`SimulationEditor`, which compiles the program to
-  a temporary `.equipment` file and runs it in `SimulatorImpl`. Sample values
-  are written to the simulated copy, not the control program. Read
+  EIKON's internal simulator APIs, which compile the program to a temporary
+  `.equipment` file and run it in a simulated copy. Sample values are written
+  to the simulated copy, not the control program. Read
   `outputs` from the status/step response; binary values are reported as
   `On`/`Off`. Call `/v1/simulation/end` to release the temporary file.
-- **Do not reuse API wrappers outside an action.** `Microblock`, `Wire`, etc. are
-  valid only inside the `runAction` closure. Endpoints serialize DTOs inside the
-  closure and re-resolve objects by id/name on the next request.
+- **Do not reuse API wrappers outside an action.** Model wrapper objects
+  (microblocks, wires, figures, labels) are valid only inside the action
+  closure. Endpoints serialize DTOs inside the closure and re-resolve objects
+  by id/name on the next request.
 - **Threading.** EIKON's model is not thread-safe. Requests are serialized by a
   single action executor. `useEdt=true` marshals mutations to the EDT; save and
-  undo/redo run off the EDT because EIKON's save progress dialog calls
-  `invokeAndWait` internally. A request that times out with `504` cancels its
-  queued action if it has not started; an action already running may still
-  complete.
-- **Save** uses EIKON's normal `ControlProgram.save()` path and may show a
+  undo/redo run off the EDT because EIKON's save progress dialog waits on the
+  UI thread and must not be invoked from that thread. A request that times out
+  with `504` cancels its queued action if it has not started; an action already
+  running may still complete.
+- **Save** uses EIKON's normal control-program save path and may show a
   progress dialog. In CLI `--script` mode the command-line save of the current
   (new) control program happens after shutdown; use `/v1/save` for explicit
   save-as.
-- **Image** `generateImage` uses EIKON's inclusive page rectangle, at least
+- **Image** EIKON's image page includes the inclusive page rectangle, at least
   1001x1001 px; the API crops to content bounds, clipping to the page image and
   optionally scales. The configured `maxImagePixels` cap is computed from that
   same page rectangle (including negative-coordinate items) even when
   `crop=false`. `background` overrides `transparent`; otherwise
   `transparent=false` composites onto white.
-- **Version coupling.** `LogicBuilderExtensionLord` is an EIKON implementation
-  class, not a formal add-on contract. Pin to EIKON 11.0.002 and re-test after
-  upgrades.
+- **Version coupling.** The script relies on EIKON's internal LogicBuilder
+  extension API, which is not a formal public contract. Pin to EIKON 11.0.002
+  and re-test after upgrades.
 - **Security.** The script is unsandboxed Groovy with the privileges of the
   EIKON process. The API must stay bound to loopback and the handshake token
   must be treated as a secret. Never expose this port directly to a network.
-  `startupFile`, `open`, `save-as`, and `symbols` accept filesystem paths with
-  the EIKON process's permissions; set `allowedRoots` to restrict them and
-  consider `allowSaveAs=false` if save-as is not needed.
+  `startupFile`, `open`, `save-as`, `symbols`, and `symbols/export` accept
+  filesystem paths with the EIKON process's permissions; set `allowedRoots` to
+  restrict them and consider `allowSaveAs=false` if save-as is not needed.

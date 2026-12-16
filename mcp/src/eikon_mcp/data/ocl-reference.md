@@ -1,6 +1,6 @@
 # EIKON OCL reference
 
-Converted from `25367.htm`. OCL is the Operator's Control Language microblock: it defines its own inputs, outputs, parameters, and execution sequence.
+Converted from the EIKON OCL help. OCL is the Operator's Control Language microblock: it defines its own inputs, outputs, parameters, and execution sequence.
 
 Use this with `eikon_add_microblock(type="ocl")` and set the OCL program through the `ocl text` property. The reference below covers declaration terms, predefined symbols, system variables, functions, control structures, and operators.
 
@@ -36,7 +36,7 @@ _[Source graphics]_ TIP To use your programmed OCL microblock in more than one c
 
 ### Sample program
 
-Transcribed from the EIKON help screenshot:
+Transcribed from the EIKON OCL help example:
 
 ```ocl
 // Enter OCL program here
@@ -61,8 +61,8 @@ EXITPROG
 section. `EVERY...DO` is a programming structure, `MIN` is a function, and
 `EXITPROG` ends execution.
 
-**EIKON 11.0.002 note:** the screenshot shows quoted descriptions after the
-`AINPUT`/`AOUTPUT` names. The OCL compiler in this build treats each quoted
+**EIKON 11.0.002 note:** the EIKON help example shows quoted descriptions after
+the `AINPUT`/`AOUTPUT` names. The OCL compiler in this build treats each quoted
 string as another declaration name, producing extra inputs/outputs. For this
 build, use comma-separated names and put descriptions in the property editor
 or a `PAR`/`VAR` declaration:
