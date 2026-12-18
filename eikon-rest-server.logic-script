@@ -68,7 +68,6 @@ import com.controlj.logicbuilder.foundation.interfaces.ExternalNamedPiece
 import com.controlj.logicbuilder.foundation.interfaces.LogicList
 import com.controlj.logicbuilder.foundation.interfaces.PropertyDisplayedFieldEditor
 import com.controlj.logicbuilder.foundation.group.Group
-import com.controlj.logicbuilder.foundation.group.GroupRegulations
 import com.controlj.logicbuilder.foundation.group.GroupingService
 import com.controlj.logicbuilder.foundation.links.Label as FoundationLabel
 import com.controlj.logicbuilder.foundation.links.Wire as FoundationWire
@@ -450,6 +449,18 @@ def safeValue = { Closure body ->
         return null
     }
 }
+
+def eikonVersion = safeValue {
+    Class.forName('com.controlj.green.common.CJProduct')
+        .getMethod('getVersion')
+        .invoke(null)?.toString()
+}
+def supportedCapabilities = [
+    certifiedGroups: safeValue {
+        Class.forName('com.controlj.logicbuilder.foundation.group.Group$Type') != null &&
+            Class.forName('com.controlj.logicbuilder.foundation.group.GroupRegulations') != null
+    } == true
+]
 
 def valueToString = { Object value ->
     if (value == null) {
@@ -4662,6 +4673,8 @@ def statusDto = {
         service: 'eikon-rest-api',
         apiVersion: '1.0',
         serverVersion: '0.1.0',
+        eikonVersion: eikonVersion,
+        capabilities: supportedCapabilities,
         instanceId: instanceId,
         pid: ProcessHandle.current().pid(),
         host: cfg.bindHost,
@@ -7155,7 +7168,24 @@ def targetLogicListForRequest = { Logic l, Object rawItems, boolean requireNonEm
     return list
 }
 
-def groupRegulationsDto = { GroupRegulations regulations ->
+def groupTypeClass = safeValue {
+    Class.forName('com.controlj.logicbuilder.foundation.group.Group$Type')
+}
+def groupRegulationsClass = safeValue {
+    Class.forName('com.controlj.logicbuilder.foundation.group.GroupRegulations')
+}
+def certifiedGroupsSupported = {
+    return supportedCapabilities.certifiedGroups == true &&
+        groupTypeClass != null && groupRegulationsClass != null
+}
+def requireCertifiedGroups = {
+    if (!certifiedGroupsSupported.call()) {
+        throw new ApiException(501, 'certified_groups_unsupported',
+            'Certified groups are not supported by the installed WebCTRL runtime')
+    }
+}
+
+def groupRegulationsDto = { Object regulations ->
     if (regulations == null) {
         return null
     }
@@ -7171,8 +7201,9 @@ def groupRegulationsDto = { GroupRegulations regulations ->
 }
 
 def groupRegulationsFromBody = { Object raw ->
+    requireCertifiedGroups.call()
     def map = raw instanceof Map ? raw : [:]
-    return new GroupRegulations(
+    def values = [
         map.certificationName == null ? null : map.certificationName.toString(),
         map.date == null ? null : map.date.toString(),
         map.version == null ? null : map.version.toString(),
@@ -7180,12 +7211,27 @@ def groupRegulationsFromBody = { Object raw ->
         map.name == null ? null : map.name.toString(),
         map.description == null ? null : map.description.toString(),
         map.type == null ? null : map.type.toString()
-    )
+    ]
+    def constructor = groupRegulationsClass?.constructors?.find {
+        it.parameterCount == 7 && it.parameterTypes.every { param -> param == String }
+    }
+    if (constructor == null) {
+        throw new ApiException(501, 'certified_groups_unsupported',
+            'This WebCTRL version does not expose certified group regulations')
+    }
+    return constructor.newInstance(
+        values[0] as Object, values[1] as Object, values[2] as Object,
+        values[3] as Object, values[4] as Object, values[5] as Object,
+        values[6] as Object)
 }
 
 def groupDto = { Group group ->
+    def groupTypeName = safeValue { group.getType()?.name()?.toLowerCase(Locale.ROOT) }
+    if (groupTypeName == null) {
+        groupTypeName = 'regular'
+    }
     return [
-        type: safeValue { group.getType()?.name()?.toLowerCase(Locale.ROOT) },
+        type: groupTypeName,
         bounds: rectDto(safeValue { group.getBounds() }),
         visualBounds: rectDto(safeValue { group.getVisualBounds() }),
         microblocks: (group.getMicroblocks() ?: []).collect {
@@ -7210,10 +7256,14 @@ def groupsDtoForLogic = { Logic l, String scopeLabel ->
     }
     def groupings = rawBlock.getLogicList().getGroupings()
     def groups = (groupings.getGroups() ?: []).collect { groupDto.call(it) }
+    def highestType = safeValue { groupings.getHighestType()?.name()?.toLowerCase(Locale.ROOT) }
+    if (highestType == null && !groups.isEmpty()) {
+        highestType = 'regular'
+    }
     return [
         scope: scopeLabel,
         fullyGrouped: safeValue { groupings.isLogicFullyGrouped() } == true,
-        highestType: safeValue { groupings.getHighestType()?.name()?.toLowerCase(Locale.ROOT) },
+        highestType: highestType,
         count: groups.size(),
         groups: groups
     ]
@@ -7248,16 +7298,26 @@ def createGroupForLogic = { Logic l, String scopeLabel, Map body ->
         throw new ApiException(400, 'invalid_group_type',
             'type must be regular or certified')
     }
+    if (type == 'certified') {
+        requireCertifiedGroups.call()
+    }
     def targets = targetLogicListForRequest.call(l, body.items, true)
     def ctx = groupContextOf.call(l)
-    def groupType = type == 'certified' ? Group.Type.Certified : Group.Type.Regular
-    def regulations = type == 'certified' ? groupRegulationsFromBody.call(body.regulations) : null
     try {
-        if (type == 'certified') {
-            ctx.service.verifyNotAlreadyGrouped(ctx.rawBlock)
+        if (certifiedGroupsSupported.call()) {
+            def groupType = groupTypeClass.valueOf(
+                type == 'certified' ? 'Certified' : 'Regular')
+            def regulations = type == 'certified' ?
+                groupRegulationsFromBody.call(body.regulations) : null
+            if (type == 'certified') {
+                ctx.service.verifyNotAlreadyGrouped(ctx.rawBlock)
+            }
+            ctx.service.group(ctx.rawBlock.getLogicList(), targets, ctx.undo,
+                ctx.interaction, ctx.rawCp, groupType, regulations)
+        } else {
+            ctx.service.group(ctx.rawBlock.getLogicList(), targets, ctx.undo,
+                ctx.interaction, ctx.rawCp)
         }
-        ctx.service.group(ctx.rawBlock.getLogicList(), targets, ctx.undo,
-            ctx.interaction, ctx.rawCp, groupType, regulations)
     } catch (Throwable t) {
         if ((t.getClass()?.simpleName ?: '').contains('OverlappingGroups')) {
             throw new ApiException(409, 'overlapping_groups',
@@ -7274,16 +7334,25 @@ def ungroupForLogic = { Logic l, String scopeLabel, Map body ->
         throw new ApiException(400, 'invalid_group_type',
             'type must be regular, certified, or all')
     }
+    if (type == 'certified') {
+        requireCertifiedGroups.call()
+    }
     def targets = targetLogicListForRequest.call(l, body.items, true)
     def ctx = groupContextOf.call(l)
-    def typeToRemove = type == 'regular' ? Group.Type.Regular :
-        (type == 'certified' ? Group.Type.Certified : null)
-    ctx.service.ungroup(ctx.rawBlock.getLogicList(), targets, ctx.undo,
-        ctx.interaction, ctx.rawCp, typeToRemove)
+    if (certifiedGroupsSupported.call()) {
+        def typeToRemove = type == 'regular' ? groupTypeClass.valueOf('Regular') :
+            (type == 'certified' ? groupTypeClass.valueOf('Certified') : null)
+        ctx.service.ungroup(ctx.rawBlock.getLogicList(), targets, ctx.undo,
+            ctx.interaction, ctx.rawCp, typeToRemove)
+    } else {
+        ctx.service.ungroup(ctx.rawBlock.getLogicList(), targets, ctx.undo,
+            ctx.interaction, ctx.rawCp)
+    }
     return groupsDtoForLogic.call(l, scopeLabel)
 }
 
 def modifyCertifiedGroupForLogic = { Logic l, String scopeLabel, Map body ->
+    requireCertifiedGroups.call()
     if (!(body.regulations instanceof Map)) {
         throw new ApiException(400, 'regulations_required',
             'regulations must be an object')
@@ -7291,8 +7360,9 @@ def modifyCertifiedGroupForLogic = { Logic l, String scopeLabel, Map body ->
     def targets = targetLogicListForRequest.call(l, body.items, true)
     def ctx = groupContextOf.call(l)
     def groupings = ctx.rawBlock.getLogicList().getGroupings()
+    def certifiedType = groupTypeClass.valueOf('Certified')
     def matched = (groupings.getGroups(targets) ?: []).findAll { group ->
-        safeValue { group.getType() } == Group.Type.Certified
+        safeValue { group.getType() } == certifiedType
     }
     if (matched.isEmpty()) {
         throw new ApiException(404, 'certified_group_not_found',
@@ -8613,8 +8683,10 @@ def exportSymbolForLogic = { Logic l, String scopeLabel, Map body ->
             throw new ApiException(409, 'no_selection',
                 'Select one or more items first or set selectedOnly=false')
         }
-        topList = LogicListInstance.getSelectionWithGroups(
-            rawBlock.getLogicList(), rawBlock.getSelectionLord())
+        def selectionList = new LogicListInstance(rawBlock.getSelectionLord())
+        rawBlock.getLogicList().getGroupings().selectEntireGroup(
+            rawBlock.getLogicList(), selectionList)
+        topList = selectionList
     } else {
         topList = new LogicListInstance(rawBlock.getLogicList())
     }
@@ -8715,8 +8787,10 @@ def duplicateLogicForRequest = { Logic l, String scopeLabel, Map body ->
             throw new ApiException(409, 'no_selection',
                 'Select one or more items first or provide items')
         }
-        topList = LogicListInstance.getSelectionWithGroups(
-            rawBlock.getLogicList(), rawBlock.getSelectionLord())
+        def selectionList = new LogicListInstance(rawBlock.getSelectionLord())
+        rawBlock.getLogicList().getGroupings().selectEntireGroup(
+            rawBlock.getLogicList(), selectionList)
+        topList = selectionList
     } else {
         topList = targetLogicListForRequest.call(l, body.items, true)
     }

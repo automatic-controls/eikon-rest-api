@@ -10,14 +10,20 @@ WebCTRL is a trademark of Automated Logic Corporation. Any other trademarks ment
 A loopback REST API hosted inside EIKON LogicBuilder, plus a thin MCP server so
 AI agents can inspect and edit the control program that is open in EIKON.
 
-Validated against **EIKON 11.0.002** (Temurin 21, Groovy 3.0.17,
-LogicBuilder API add-on 1.12.0).
+Validated against **EIKON 9.0.002, 10.0.002, and 11.0.002**
+(LogicBuilder API add-ons 1.10.0 / 1.11.0 / 1.12.0; Temurin 17 / 21;
+Groovy 3.0.9 / 3.0.17). The script plugin must be installed and enabled in
+EIKON. Feature availability can depend on the installed LogicBuilder runtime;
+`/v1/status` reports `eikonVersion` and `capabilities` (for example
+`capabilities.certifiedGroups`). Certified group endpoints return
+`501 certified_groups_unsupported` when the runtime lacks that support.
 
 ## What works
 
 - Read status, type catalog, program, logic, microblocks, wires, figures, labels
-- Read/update program settings and create new programs; read/save program data
-  blobs, general properties, translations, and LON protocol mappings
+- Read/update program settings and create new programs; read, write, and delete
+  program data blobs, general properties, and translations; read and update
+  program/microblock protocol mappings
 - Read the current editor selection and best-effort property-editor target;
   set or clear the selection
 - Inspect live microblock-type/microblock property metadata and run atomic
@@ -36,7 +42,8 @@ LogicBuilder API add-on 1.12.0).
 - Inspect/edit custom microblock inner logic, refresh custom shapes, export
   symbols, duplicate logic, and delete multiple items in one action
 - Inspect/update RNET menu order and screen options; inspect/edit graphic
-  properties; create/remove regular and certified groups
+  properties; create/update/remove regular groups and, when supported,
+  certified groups
 - Render the current logic to a cropped PNG
 - Validate, save/save-as, undo, redo
 - Run EIKON's simulator: compile, set sample values, step/run/stop/settings/end
@@ -57,10 +64,11 @@ UI-only operations such as opening/closing windows or viewport screenshots.
 | `docs/microblock-reference.md` | Generated type-ID/property reference for agents and humans |
 | `docs/ocl-reference.md` | Full OCL language reference converted from EIKON help |
 | `docs/api-internals.md` | DTO shapes, addressing, undo, simulation, errors, and concurrency |
+| `skills/` | Canonical task-oriented workflow skill documents (`<name>/SKILL.md`) for agents using the MCP server |
 | `tools/build_microblock_reference.py` | Regenerates the microblock reference from the installed EIKON help |
 | `tools/build_ocl_reference.py` | Regenerates the OCL reference from the installed EIKON help |
 | `mcp/` | Python MCP stdio server (`uv` project) |
-| `mcp/src/eikon_mcp/data/` | Copies of `docs/*.md` and generated `microblocks.json` bundled with the MCP package |
+| `mcp/src/eikon_mcp/data/` | Copies of `docs/*.md`, `skills/*/SKILL.md`, and generated `microblocks.json` bundled with the MCP package |
 | `mcp/tests/` | Standard-library unit tests and opt-in live EIKON integration test |
 
 ## Quick start
@@ -95,9 +103,9 @@ Handshake location (default):
 Override the directory with `EIKON_API_HOME`. The script creates
 `config.json` next to the handshake on first run.
 
-> The script plugin must be installed/enabled in EIKON. If new `.logic-script`
-> files do not appear in the Scripts menu, add the file through the EIKON script
-> editor or register it in `logic.scripts` and restart EIKON.
+ > The script plugin must be installed/enabled in EIKON. If new `.logic-script`
+ > files do not appear in the Scripts menu, add the file through the EIKON script
+ > editor or register it in `logic.scripts` and restart EIKON.
 
 ### 2. Run as a dedicated CLI server (optional)
 
@@ -188,7 +196,7 @@ tools to `root`).
 | Method | Path | Meaning |
 |---|---|---|
 | GET | `/health` | Unauthenticated liveness |
-| GET | `/v1/status` | Mode, active file, counts, undo/redo state |
+| GET | `/v1/status` | Mode, EIKON version/capabilities, active file, counts, undo/redo state |
 | GET | `/v1/types?scope=...` | Microblock type ids allowed in the scope |
 | GET/PATCH/PUT | `/v1/program/settings` | Program metadata/settings; `title` is read-only |
 | POST | `/v1/program/new` | Create a new program, closing the active document (`saveCurrent`/`discardCurrent`, initial settings) |
@@ -205,16 +213,16 @@ tools to `root`).
 | GET/PATCH/PUT | `/v1/program/protocol-mapping?protocol=lon&option=program%20id\|self%20doc%20string` | Program-level LON mapping |
 | GET/PUT/POST | `/v1/program/rnet-menu-order` | RNET menu order, show-first timing, and screen options |
 | GET/PATCH/PUT | `/v1/program/graphic-properties` | Program graphic comments/properties |
-| GET/POST | `/v1/groups` | Read groups or create regular/certified group |
-| POST | `/v1/groups/ungroup` | Remove regular/certified/all groups intersecting items |
-| PATCH/PUT | `/v1/groups/certified` | Replace regulations on one certified group |
+| GET/POST | `/v1/groups` | Read groups or create a regular/certified group (certified requires runtime support) |
+| POST | `/v1/groups/ungroup` | Remove regular/certified/all groups intersecting items (certified requires runtime support) |
+| PATCH/PUT | `/v1/groups/certified` | Replace regulations on one certified group (requires runtime support) |
 | GET | `/v1/logic?scope=...&includeProperties=false&limit=&offset=&summary=` | Logic snapshot; paging/summary |
-| POST | `/v1/logic/delete` | Delete selected items in one action |
+| POST | `/v1/logic/delete` | Delete listed items in one action |
 | POST | `/v1/logic/duplicate` | Duplicate items/selection/all logic via `.logicsymbol` |
 | GET/POST | `/v1/selection?scope=...&includeProperties=false` | Read, set, or clear editor selection and property-editor target |
 | POST | `/v1/find` | Literal/regex search across microblock properties, labels, text figures, custom inner logic |
 | POST | `/v1/replace` | Preview or apply literal/regex replacements with validation/rollback |
-| GET | `/v1/program/netlist?format=json\|markdown\|ssa&scope=...&includeProperties=false&summary=false` | Connectivity graph, labels, execution order, unresolved endpoints |
+| GET | `/v1/program/netlist?format=json\|markdown\|ssa&scope=...&includeProperties=false&summary=false` | Connectivity graph, labels, execution order, unresolved endpoints (`summary=true` requires `format=json`) |
 | GET | `/v1/program/edit-order?includeFields=true&includeProperties=false&includeItems=true&scope=...` | Edit order and Improved Edit Order fields |
 | PUT/POST | `/v1/program/edit-order` | Replace the complete ordered microblock list |
 | POST | `/v1/program/edit-order/move` | Move one microblock by position or direction |
@@ -396,7 +404,10 @@ uv run --with beautifulsoup4 python tools/build_ocl_reference.py --help-html <pa
 The generators write both `docs/` and the bundled copies in
 `mcp/src/eikon_mcp/data/`. If you edit `docs/api-internals.md`, copy it to
 `mcp/src/eikon_mcp/data/api-internals.md` as well so
-`eikon_get_api_internals` serves the updated text.
+`eikon_get_api_internals` serves the updated text. If you edit files under
+`skills/`, copy them to `mcp/src/eikon_mcp/data/skills/` with the same layout
+and restart the MCP process; the unit tests verify that the copies stay in sync
+and that skill tool/resource references resolve.
 
 `eikon_render_png` returns an MCP image content block. Mutating/delete tools
 carry MCP behavioral annotations; clients may prompt for destructive calls.
@@ -408,6 +419,34 @@ home/info/diagnostics/maintenance/alarm screen options are selected. This is a
 display menu order, not the control program's execution order; changing it does
 not change scan/execution order.
 
+## Agent skills
+
+Task-oriented workflow skills are bundled for agents that benefit from
+procedural guidance beyond the server `instructions` and tool schemas. They are
+exposed in two ways:
+
+- As MCP prompts with the same names, for clients that display prompts.
+- As MCP resources `eikon://skills/<name>`, plus the index `eikon://skills`.
+
+Skill-aware filesystem clients can load the canonical files directly from
+`skills/<name>/SKILL.md`.
+
+| Skill | Use when |
+|---|---|
+| `eikon-control-program-editing` | General inspect/edit/validate/save workflows, scopes, addressing, undo limits, and recovery |
+| `eikon-ocl-programming` | Writing or debugging OCL in a microblock's `ocl text` property |
+| `eikon-wiring-and-layout` | Adding, wiring, moving, labeling, styling, or visually inspecting logic |
+| `eikon-search-replace-and-refactor` | Literal/regex `find` and `replace`, including nested custom logic and validation rules |
+| `eikon-simulation-testing` | Deterministic simulation, sample values, timers, and OCL behavior |
+| `eikon-program-configuration` | Program settings/new, data, properties, translations, protocol mappings, RNET, graphic properties, groups, and selection |
+
+All skills assume only the current LogicBuilder control program and reference
+the MCP tool names and resources. They are workflow guidance;
+`eikon_get_api_internals` remains the authoritative behavioral contract, and
+`eikon_list_microblock_types` remains authoritative for the types available in
+the current program and license. Restart the MCP process after changing bundled
+skill files.
+
 ## Tests
 
 The MCP wrapper has a standard-library `unittest` suite:
@@ -417,7 +456,12 @@ cd mcp
 .venv\Scripts\python -m unittest discover -s tests -v
 ```
 
-The live EIKON tests are opt-in because they launch EIKON in CLI mode:
+The unit suite also validates the bundled skill documents: frontmatter,
+canonical/bundled copy sync, referenced tool/resource names, and prompt/resource
+registration.
+
+The live EIKON tests are opt-in because they launch EIKON in CLI mode (the
+suite has been run against EIKON 9.0.002, 10.0.002, and 11.0.002):
 
 ```powershell
 $env:EIKON_EXE = "C:\path\to\WebCTRL\EIKON.exe"
@@ -429,9 +473,11 @@ point edits, labels, all figure types with patterns/geometry/order, edit-order/
 groups, layout moves, save/open/close/new, program settings, property metadata
 and bulk updates, literal/regex find and replace, program data/general
 properties/translations, custom inner logic, symbol export/import/duplication/
-delete, RNET menu order, regular/certified groups, graphic properties,
-selection, validation fallback, image rendering, protocol-mapping error paths,
-and shutdown. They do not modify a user control program. One assertion
+delete, RNET menu order, regular groups and certified groups when supported,
+graphic properties, selection, validation fallback, image rendering,
+protocol-mapping error paths, simulation
+start/values/step/settings/run/stop/end, and shutdown. They do not modify a
+user control program. One assertion
 intentionally opens a corrupt `.equipment` file; EIKON may display an “Invalid
 file” dialog during that test while the API verifies the failure and restores
 the previous document.
@@ -439,19 +485,24 @@ the previous document.
 ## Agent/LLM usage notes
 
 The MCP server sends these rules in its `instructions`; they are repeated here
-for API-only callers. For exact DTOs, addressing, undo, error, and simulation
-semantics, see `docs/api-internals.md` or the `eikon://api-internals` resource.
+for API-only callers. For multi-step tasks, use the matching skill prompt or
+resource under `eikon://skills/<name>` (see [Agent skills](#agent-skills)). For
+exact DTOs, addressing, undo, error, and simulation semantics, see
+`docs/api-internals.md` or the `eikon://api-internals` resource.
 
 - Only one control program is active. Use `eikon_list_documents`,
   `eikon_open_program`, and `eikon_close_program` for lifecycle changes. Opening
-  a different file saves the current document by default; pass
-  `discard_current=true` only to discard it deliberately.
+  a different file or creating a new program saves the current document by
+  default; pass `discard_current=true` (open/new) or `discard=true` (close) only
+  to discard it deliberately.
 - This API operates on the **current LogicBuilder control program**, not the
   controller, SiteBuilder, ViewBuilder, or EIKON app-level actions.
 - Use `includeProperties=false` for program/logic snapshots; fetch one
-  microblock when you need its property values. Use `summary=true` or
-  `limit`/`offset` on program/logic reads for large programs; netlist
-  `summary=true` omits nodes/nets but keeps counts and execution order.
+  microblock when you need its property values. Use `summary=true` when you
+  only need counts and bounds; use `summary=false` with
+  `includeProperties=false` plus `limit`/`offset` to page items on large
+  programs. Netlist `summary=true` omits nodes/nets but keeps counts and
+  execution order.
 - Use `/v1/program/edit-order` (or the `eikon_*_edit_order` tools) to inspect
   and reorder execution/edit order. `editOrderFields` exposes the values shown
   by EIKON's Improved Edit Order window.
@@ -548,8 +599,11 @@ semantics, see `docs/api-internals.md` or the `eikon://api-internals` resource.
   `crop=false`. `background` overrides `transparent`; otherwise
   `transparent=false` composites onto white.
 - **Version coupling.** The script relies on EIKON's internal LogicBuilder
-  extension API, which is not a formal public contract. Pin to EIKON 11.0.002
-  and re-test after upgrades.
+  extension API, which is not a formal public contract. Tested with EIKON
+  9.0.002, 10.0.002, and 11.0.002. Feature availability can differ by runtime:
+  check `/v1/status` `eikonVersion` and `capabilities`; certified group
+  endpoints return `501 certified_groups_unsupported` when the installed
+  runtime lacks that support. Re-test after upgrades.
 - **Security.** The script is unsandboxed Groovy with the privileges of the
   EIKON process. The API must stay bound to loopback and the handshake token
   must be treated as a secret. Never expose this port directly to a network.

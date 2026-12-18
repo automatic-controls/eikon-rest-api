@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -235,6 +237,102 @@ class BundledDocsTests(unittest.TestCase):
                     (docs / name).read_text(encoding="utf-8"),
                     f"{name} is out of sync with docs/{name}",
                 )
+
+
+class SkillDocumentTests(unittest.TestCase):
+    def test_skills_match_bundled_copies(self) -> None:
+        skills = Path(__file__).resolve().parents[2] / "skills"
+        if not skills.is_dir():
+            self.skipTest("skills directory not present")
+        root_docs = {
+            path.parent.name: path.read_text(encoding="utf-8")
+            for path in sorted(skills.glob("*/SKILL.md"))
+        }
+        bundled = {skill["name"]: skill["markdown"] for skill in server._SKILLS}
+        self.assertEqual(set(root_docs), set(bundled))
+        for name, markdown in root_docs.items():
+            with self.subTest(skill=name):
+                self.assertEqual(
+                    markdown,
+                    bundled[name],
+                    f"skills/{name}/SKILL.md is out of sync with the bundled copy",
+                )
+
+    def test_skill_frontmatter_handles_bom_and_rejects_duplicate_keys(self) -> None:
+        sample = "\ufeff---\nname: test-skill\ndescription: \"test: description\"\n---\n\n# Test\n"
+        self.assertEqual(
+            server._parse_skill_document(sample),
+            ("test-skill", "test: description", "Test"),
+        )
+        duplicate = "---\nname: a\nname: b\ndescription: x\n---\n# A\n"
+        with self.assertRaises(ValueError):
+            server._parse_skill_document(duplicate)
+
+    def test_skill_metadata_and_references(self) -> None:
+        tools = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+        resources = {
+            str(resource.uri) for resource in asyncio.run(server.mcp.list_resources())
+        }
+        self.assertTrue(server._SKILLS)
+        for skill in server._SKILLS:
+            with self.subTest(skill=skill["name"]):
+                name, description, title = server._parse_skill_document(
+                    skill["markdown"]
+                )
+                self.assertEqual(name, skill["name"])
+                self.assertRegex(name, r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+                self.assertLessEqual(len(name), 64)
+                self.assertLessEqual(len(description), 1024)
+                self.assertTrue(description.strip())
+                self.assertTrue(title.strip())
+                tool_refs = set(
+                    re.findall(r"\beikon_[a-z0-9_]+\b", skill["markdown"])
+                )
+                self.assertTrue(tool_refs)
+                self.assertEqual(
+                    tool_refs - tools,
+                    set(),
+                    f"unknown tool reference(s) in {name}",
+                )
+                resource_refs = set(
+                    re.findall(r"eikon://[A-Za-z0-9._/-]+", skill["markdown"])
+                )
+                self.assertEqual(
+                    resource_refs - resources,
+                    set(),
+                    f"unknown resource reference(s) in {name}",
+                )
+
+    def test_skill_prompts_and_resources(self) -> None:
+        expected = {skill["name"] for skill in server._SKILLS}
+        prompts = asyncio.run(server.mcp.list_prompts())
+        self.assertEqual(expected, {prompt.name for prompt in prompts})
+        resources = {
+            str(resource.uri) for resource in asyncio.run(server.mcp.list_resources())
+        }
+        self.assertIn("eikon://skills", resources)
+        self.assertIn("eikon://skills", server.mcp.instructions)
+        for skill in server._SKILLS:
+            with self.subTest(skill=skill["name"]):
+                self.assertIn(skill["name"], server.mcp.instructions)
+                resource_uri = f"eikon://skills/{skill['name']}"
+                self.assertIn(resource_uri, resources)
+                contents = asyncio.run(server.mcp.read_resource(resource_uri))
+                self.assertEqual(
+                    "\n".join(part.content for part in contents),
+                    skill["markdown"],
+                )
+                prompt_result = asyncio.run(
+                    server.mcp.get_prompt(skill["name"])
+                )
+                self.assertEqual(len(prompt_result.messages), 1)
+                message = prompt_result.messages[0]
+                content = message.content
+                text = content.text if hasattr(content, "text") else str(content)
+                self.assertIn(skill["markdown"], text)
+        index = server.eikon_skills_index_resource()
+        for skill in server._SKILLS:
+            self.assertIn(f"eikon://skills/{skill['name']}", index)
 
 
 class ErrorTests(unittest.TestCase):

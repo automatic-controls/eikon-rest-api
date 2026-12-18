@@ -4,8 +4,12 @@ This document describes the behavior an agent needs to use the API correctly
 without requiring access to EIKON internals. It complements the endpoint
 catalog and examples in the project README.
 
-Validated against EIKON 11.0.002, LogicBuilder API add-on 1.12.0, and the
-in-process script plugin.
+Validated against EIKON 9.0.002, 10.0.002, and 11.0.002 (LogicBuilder API
+add-ons 1.10.0, 1.11.0, and 1.12.0), and the in-process script plugin.
+Feature availability can depend on the installed LogicBuilder runtime.
+`/v1/status` reports `eikonVersion` and `capabilities`; certified group
+endpoints return `501 certified_groups_unsupported` when the runtime lacks
+that support.
 
 ## 1. Runtime topology and lifetime
 
@@ -162,6 +166,8 @@ reversed requests still work when the direction is unambiguous.
   "service": "eikon-rest-api",
   "apiVersion": "1.0",
   "serverVersion": "0.1.0",
+  "eikonVersion": "11.0",
+  "capabilities": {"certifiedGroups": true},
   "instanceId": "uuid",
   "pid": 1234,
   "host": "127.0.0.1",
@@ -187,7 +193,11 @@ control program is active, or in fallback mode without a bound logic,
 `activeControlProgram` is `false`, `file`/`metric`/
 `modified`/`locked`/`undoSize`/`redoSize` are `null`, `bounds` is `null`, and
 counts are zero. `file` is `null` for an unsaved program. `counts` are for the
-root logic.
+root logic. `eikonVersion` is the product version reported by EIKON (for
+example `9.0`, `10.0`, `11.0`), and `capabilities` reports detected
+version-dependent API support; `certifiedGroups` is `true` when the installed
+LogicBuilder runtime exposes certified group support, and certified group
+endpoints return `501 certified_groups_unsupported` when it is `false`.
 
 ### Program
 
@@ -678,7 +688,12 @@ groups return `409 overlapping_groups`. `POST /v1/groups/ungroup` accepts
 `regular`). `PATCH/PUT /v1/groups/certified`
 accepts `{items, regulations}` and replaces regulations on the single certified
 group intersecting `items`; missing/multiple matches return
-`404 certified_group_not_found` / `409 multiple_certified_groups`.
+`404 certified_group_not_found` / `409 multiple_certified_groups`. Regular
+grouping is supported whenever the grouping service is available. Certified
+grouping, certified regulation updates, and `type: "certified"` ungroup require
+runtime support; check `/v1/status` `capabilities.certifiedGroups`. When
+unsupported, certified creation/update and explicit `type: "certified"` ungroup
+return `501 certified_groups_unsupported`.
 
 ### Graphic properties
 
@@ -1131,6 +1146,7 @@ default logic image generator if direct painting is unavailable).
 | 409 | No active control program/logic, unsaved document, multiple documents open, duplicate reference name, empty edit order, placement collision, wire collision/failure or unsupported mid-span reroute, close failure/veto, symbol import failure, file exists, locked control program, failed label rename, ambiguous label display name, overlapping/conflicting groups, missing selection, or simulation state conflict (not started/already started/running) |
 | 413 | Request body too large |
 | 500 | Unexpected EIKON/Groovy failure, open/save verification failure, simulation start/step failure, or incomplete rollback/cleanup (endpoint-specific `*_rollback_failed` codes) |
+| 501 | Requested feature is unavailable in the installed WebCTRL runtime (for example `certified_groups_unsupported` when certified group classes are absent) |
 | 503 | Binding fallback, or control-program/simulation operations unavailable |
 | 504 | Action exceeded `actionTimeoutSeconds` (default 120) |
 
@@ -1166,19 +1182,26 @@ default logic image generator if direct painting is unavailable).
 - Mutating/delete tools carry MCP annotations; clients may prompt.
 - Scoped MCP tools accept `root`, `active`, or
   `root/<custom-ref>[/<embedded-ref>...]`; nested segments are URL-encoded.
-  Edit-order, find/replace, inner logic, figure order, groups, protocol mappings,
-  graphic properties, selection, and item mutation tools use this scope helper.
+  Types, logic, netlist, edit-order, find/replace, inner logic, figure order,
+  groups, protocol mappings, graphic properties, selection, and item mutation
+  tools use this scope helper.
 - New tool families cover program settings/new, property metadata/bulk updates,
   inner custom logic, regex/literal find/replace, RNET menu order, symbol
   export/duplication/bulk delete, program data/general properties/translations/
   protocol mappings, groups/certification, graphic properties, and selection.
-  `eikon_find` rejects empty queries; `eikon_replace` defaults to preview
-  (`apply=false`). Typed request models use camelCase aliases for API fields and
-  reject unknown fields where defined, matching the REST contract.
+  `eikon_find` and `eikon_replace` reject empty queries; `eikon_replace`
+  defaults to preview (`apply=false`). Typed request models use camelCase
+  aliases for API fields and reject unknown fields where defined, matching the
+  REST contract.
 - The wrapper does not expose arbitrary Groovy evaluation. File access is
   limited to the program open/save-as and symbol import/export paths accepted by
   the API; when the API's `allowedRoots` is configured, those paths are
   restricted.
+- Task-oriented workflow skills are exposed as MCP prompts and as resources
+  under `eikon://skills` (index) and `eikon://skills/<name>`. Canonical skill
+  files live in `skills/<name>/SKILL.md` and are bundled in
+  `mcp/src/eikon_mcp/data/skills/` with the other server data. Skills are
+  workflow guidance; this document remains the behavioral contract.
 - `eikon_get_microblock_reference` and `eikon_get_ocl_reference` are static
   references; `/v1/types` is authoritative for the current program/license.
 
@@ -1201,17 +1224,21 @@ default logic image generator if direct painting is unavailable).
   protocol_mapping_not_available`. Grouping/certification uses EIKON's internal
   grouping service; UI feature flags can report unsupported in CLI mode even
   though the underlying operations work, so the API does not gate on those UI
-  flags. RNET menu order requires EIKON's RNET menu editor/choice metadata and
-  only includes RNET-capable microblocks.
+  flags beyond runtime capability detection for certified groups. RNET menu
+  order requires EIKON's RNET menu editor/choice metadata and only includes
+  RNET-capable microblocks.
 - Program title is read-only; `suppressLogicPage` requires a permissions marker.
 - `allowedRoots` applies to startupFile, open, save-as, symbol import, and
   symbol export.
 - The script relies on EIKON's internal LogicBuilder extension, simulator, and
-  image-rendering APIs, which are not a formal public contract. Pin to EIKON
-  11.0.002 and re-run integration tests after upgrades.
-- The static microblock reference contains 179 entries from the installed
-  EIKON microblock help; `/v1/types` returns the types allowed by the current
-  license and control-program type.
+  image-rendering APIs, which are not a formal public contract. Tested with
+  EIKON 9.0.002, 10.0.002, and 11.0.002; re-run integration tests after
+  upgrades. Use `/v1/status` `eikonVersion`/`capabilities` for runtime feature
+  detection.
+- The static microblock reference contains 179 entries generated from the
+  EIKON 11.0.002 microblock help; older versions may expose different
+  microblock sets/properties. `/v1/types` returns the types allowed by the
+  current installation, license, and control-program type.
 - Netlist connectivity is derived geometrically from wires, labels, and
   receptacle coordinates. Orthogonal wire segments are indexed by coordinate;
   diagonal segments use a linear fallback. Unusual constructs can appear in

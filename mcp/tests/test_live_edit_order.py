@@ -854,6 +854,15 @@ class LiveEditOrderTests(unittest.TestCase):
 
                 status = _request(base, token, "GET", "/v1/status")
                 self.assertTrue(status["activeControlProgram"])
+                self.assertTrue(status.get("eikonVersion"))
+                self.assertIn("certifiedGroups", status.get("capabilities", {}))
+                certified_supported = bool(status["capabilities"]["certifiedGroups"])
+                major_version = int(status["eikonVersion"].split(".")[0])
+                if major_version >= 11:
+                    self.assertTrue(
+                        certified_supported,
+                        f"eikonVersion={status['eikonVersion']}",
+                    )
                 types = _request(base, token, "GET", "/v1/types")
                 type_ids = {item["id"] for item in types["types"]}
                 self.assertTrue({"parb", "bbo", "asvi", "and", "or"} <= type_ids)
@@ -1831,41 +1840,77 @@ class LiveEditOrderTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(ungrouped["count"], 0)
-                certified = _request(
-                    base,
-                    token,
-                    "POST",
-                    "/v1/groups",
-                    {
-                        "type": "certified",
-                        "items": [{"kind": "microblock", "id": "p1"}],
-                        "regulations": {
-                            "name": "Probe",
-                            "type": "Title24",
+                if certified_supported:
+                    certified = _request(
+                        base,
+                        token,
+                        "POST",
+                        "/v1/groups",
+                        {
+                            "type": "certified",
+                            "items": [{"kind": "microblock", "id": "p1"}],
+                            "regulations": {
+                                "name": "Probe",
+                                "type": "Title24",
+                            },
                         },
-                    },
-                )
-                self.assertEqual(certified["count"], 1)
-                certified_group = certified["groups"][0]
-                self.assertEqual(certified_group["type"], "certified")
-                self.assertEqual(certified_group["regulations"]["name"], "Probe")
-                certified_updated = _request(
-                    base,
-                    token,
-                    "PATCH",
-                    "/v1/groups/certified",
-                    {
-                        "items": [{"kind": "microblock", "id": "p1"}],
-                        "regulations": {
-                            "name": "Probe2",
-                            "description": "updated",
+                    )
+                    self.assertEqual(certified["count"], 1)
+                    certified_group = certified["groups"][0]
+                    self.assertEqual(certified_group["type"], "certified")
+                    self.assertEqual(certified_group["regulations"]["name"], "Probe")
+                    certified_updated = _request(
+                        base,
+                        token,
+                        "PATCH",
+                        "/v1/groups/certified",
+                        {
+                            "items": [{"kind": "microblock", "id": "p1"}],
+                            "regulations": {
+                                "name": "Probe2",
+                                "description": "updated",
+                            },
                         },
-                    },
-                )
-                self.assertEqual(
-                    certified_updated["groups"][0]["regulations"]["name"],
-                    "Probe2",
-                )
+                    )
+                    self.assertEqual(
+                        certified_updated["groups"][0]["regulations"]["name"],
+                        "Probe2",
+                    )
+                else:
+                    for method, path, body in [
+                        (
+                            "POST",
+                            "/v1/groups",
+                            {
+                                "type": "certified",
+                                "items": [{"kind": "microblock", "id": "p1"}],
+                                "regulations": {"name": "Probe", "type": "Title24"},
+                            },
+                        ),
+                        (
+                            "PATCH",
+                            "/v1/groups/certified",
+                            {
+                                "items": [{"kind": "microblock", "id": "p1"}],
+                                "regulations": {"name": "Probe2"},
+                            },
+                        ),
+                        (
+                            "POST",
+                            "/v1/groups/ungroup",
+                            {
+                                "type": "certified",
+                                "items": [{"kind": "microblock", "id": "p1"}],
+                            },
+                        ),
+                    ]:
+                        with self.assertRaises(urllib.error.HTTPError) as caught:
+                            _request(base, token, method, path, body)
+                        self.assertEqual(caught.exception.code, 501)
+                        error = json.loads(caught.exception.read().decode("utf-8"))
+                        self.assertEqual(
+                            error["error"]["code"], "certified_groups_unsupported"
+                        )
                 ungrouped_all = _request(
                     base,
                     token,
@@ -2377,6 +2422,101 @@ class LiveEditOrderTests(unittest.TestCase):
                     ).resolve(),
                     probe_file.resolve(),
                 )
+            finally:
+                _stop_eikon(process, home, base, token)
+
+    def test_simulation_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            process = None
+            base = None
+            token = None
+            try:
+                process, base, token = _start_eikon(
+                    home, os.environ["EIKON_EXE"]
+                )
+                created = _request(
+                    base,
+                    token,
+                    "POST",
+                    "/v1/microblocks",
+                    {
+                        "type": "parb",
+                        "x": 40,
+                        "y": 40,
+                        "properties": {"reference name": "sim_parb"},
+                    },
+                )
+                self.assertEqual(created["referenceName"], "sim_parb")
+                initial = _request(base, token, "GET", "/v1/simulation")
+                self.assertFalse(initial["initialized"])
+                started = _request(
+                    base,
+                    token,
+                    "POST",
+                    "/v1/simulation/start",
+                    {
+                        "stepEveryMs": 100,
+                        "oneStepMs": 60000,
+                        "communicationsOk": True,
+                        "autoStart": False,
+                    },
+                )
+                self.assertTrue(started["initialized"])
+                self.assertFalse(started["running"])
+                before_time = started["simulatedTimeMillis"]
+                updated = _request(
+                    base,
+                    token,
+                    "POST",
+                    "/v1/simulation/values",
+                    {
+                        "values": [
+                            {
+                                "microblock": "sim_parb",
+                                "property": "default value",
+                                "value": True,
+                            }
+                        ]
+                    },
+                )
+                self.assertEqual(updated["applied"][0]["microblock"], "sim_parb")
+                self.assertEqual(updated["applied"][0]["value"], "true")
+                stepped = _request(
+                    base, token, "POST", "/v1/simulation/step", {}
+                )
+                self.assertTrue(stepped["initialized"])
+                self.assertFalse(stepped["running"])
+                self.assertGreater(stepped["simulatedTimeMillis"], before_time)
+                self.assertTrue(
+                    any(
+                        item.get("microblock") == "sim_parb"
+                        for item in stepped.get("outputs", [])
+                    )
+                )
+                settings = _request(
+                    base,
+                    token,
+                    "POST",
+                    "/v1/simulation/settings",
+                    {"stepEveryMs": 200, "oneStepMs": 120000},
+                )
+                self.assertEqual(settings["stepEveryMs"], 200)
+                self.assertEqual(settings["oneStepMs"], 120000)
+                running = _request(
+                    base, token, "POST", "/v1/simulation/run", {}
+                )
+                self.assertTrue(running["running"])
+                stopped = _request(
+                    base, token, "POST", "/v1/simulation/stop", {}
+                )
+                self.assertFalse(stopped["running"])
+                ended = _request(
+                    base, token, "POST", "/v1/simulation/end", {}
+                )
+                self.assertTrue(ended["ended"])
+                final = _request(base, token, "GET", "/v1/simulation")
+                self.assertFalse(final["initialized"])
             finally:
                 _stop_eikon(process, home, base, token)
 

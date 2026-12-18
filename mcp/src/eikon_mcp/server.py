@@ -87,13 +87,21 @@ mcp = MCPServer(
         "to preview. Use the program settings/new, data, general-properties, "
         "translations, protocol-mapping, RNET-menu-order, graphic-properties, "
         "and group/certification tools for broader editing capabilities. "
+        "Check eikonVersion and capabilities from eikon_status before using "
+        "version-dependent features; certified group endpoints require runtime "
+        "support and otherwise return 501 certified_groups_unsupported. "
         "Permissions and unlock editing are intentionally not exposed yet. "
         "Only the current LogicBuilder "
         "control program is exposed; controller execution, SiteBuilder/"
         "ViewBuilder operations, and EIKON app-level actions are out of scope. "
-        "eikon_save may block while EIKON displays its save dialog. Use "
-        "eikon_get_api_internals or eikon://api-internals for DTO schemas and "
-        "the full behavioral contract."
+        "eikon_save may block while EIKON displays its save dialog. For "
+        "multi-step tasks, use the `eikon://skills` index or the matching "
+        "skill prompt/resource (`eikon://skills/<name>`): "
+        "eikon-control-program-editing, "
+        "eikon-ocl-programming, eikon-wiring-and-layout, "
+        "eikon-search-replace-and-refactor, eikon-simulation-testing, and "
+        "eikon-program-configuration. Use eikon_get_api_internals or "
+        "eikon://api-internals for DTO schemas and the full behavioral contract."
     ),
     log_level="WARNING",
 )
@@ -124,6 +132,82 @@ _REFERENCE_MARKDOWN_RESOURCE = files("eikon_mcp").joinpath(
 )
 _OCL_MARKDOWN_RESOURCE = files("eikon_mcp").joinpath("data/ocl-reference.md")
 _API_INTERNALS_RESOURCE = files("eikon_mcp").joinpath("data/api-internals.md")
+_SKILLS_DIRECTORY = files("eikon_mcp").joinpath("data/skills")
+
+
+def _parse_skill_document(markdown: str) -> tuple[str, str, str]:
+    if markdown.startswith("\ufeff"):
+        markdown = markdown[1:]
+    lines = markdown.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError("skill document must start with YAML frontmatter")
+    try:
+        end = next(
+            index
+            for index in range(1, len(lines))
+            if lines[index].strip() == "---"
+        )
+    except StopIteration as exc:
+        raise ValueError("skill frontmatter is not terminated") from exc
+    metadata: dict[str, str] = {}
+    for line in lines[1:end]:
+        key, separator, value = line.partition(":")
+        if not separator:
+            continue
+        key = key.strip()
+        if key in metadata:
+            raise ValueError(f"duplicate skill frontmatter key {key!r}")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        metadata[key] = value
+    name = metadata.get("name", "")
+    description = metadata.get("description", "")
+    if not name or not description:
+        raise ValueError("skill frontmatter requires name and description")
+    title = next(
+        (line[2:].strip() for line in lines[end + 1 :] if line.startswith("# ")),
+        name,
+    )
+    return name, description, title
+
+
+def _load_skill_documents() -> list[dict[str, str]]:
+    skills: list[dict[str, str]] = []
+    names: set[str] = set()
+    for path in sorted(_SKILLS_DIRECTORY.iterdir(), key=lambda item: item.name):
+        if not path.is_dir():
+            continue
+        skill_file = path.joinpath("SKILL.md")
+        if not skill_file.is_file():
+            raise ValueError(f"skill directory {path.name!r} is missing SKILL.md")
+        markdown = skill_file.read_text(encoding="utf-8")
+        name, description, title = _parse_skill_document(markdown)
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or len(name) > 64:
+            raise ValueError(f"invalid skill name {name!r}")
+        if not description.strip() or len(description) > 1024:
+            raise ValueError(f"invalid description for skill {name!r}")
+        if name != path.name:
+            raise ValueError(
+                f"skill name {name!r} does not match directory {path.name!r}"
+            )
+        if name in names:
+            raise ValueError(f"duplicate skill name {name!r}")
+        names.add(name)
+        skills.append(
+            {
+                "name": name,
+                "description": description,
+                "title": title,
+                "markdown": markdown,
+            }
+        )
+    if not skills:
+        raise ValueError("no bundled skill documents found")
+    return skills
+
+
+_SKILLS = _load_skill_documents()
 
 
 def _tool_error(exc: EikonApiError) -> ToolError:
@@ -367,6 +451,77 @@ def eikon_get_ocl_reference(
 def eikon_api_internals_resource() -> str:
     """Return the full API internals guide as Markdown."""
     return _API_INTERNALS_RESOURCE.read_text(encoding="utf-8")
+
+
+@mcp.resource(
+    "eikon://skills",
+    name="EIKON workflow skills",
+    description=(
+        "Index of task-oriented workflow skills for using the EIKON MCP "
+        "server safely and effectively."
+    ),
+    mime_type="text/markdown",
+)
+def eikon_skills_index_resource() -> str:
+    """Return an index of the bundled EIKON workflow skills."""
+    lines = [
+        "# EIKON workflow skills",
+        "",
+        "Use the matching skill prompt or resource before multi-step work:",
+        "",
+    ]
+    for skill in _SKILLS:
+        lines.extend(
+            [
+                f"## {skill['title']}",
+                "",
+                f"- Name: `{skill['name']}`",
+                f"- Resource: `eikon://skills/{skill['name']}`",
+                f"- Description: {skill['description']}",
+                "",
+            ]
+        )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _register_skill(skill: dict[str, str]) -> None:
+    name = skill["name"]
+    description = skill["description"]
+    title = skill["title"]
+    markdown = skill["markdown"]
+
+    def skill_resource() -> str:
+        return markdown
+
+    skill_resource.__name__ = f"eikon_skill_{name.replace('-', '_')}_resource"
+    skill_resource.__doc__ = description
+    mcp.resource(
+        f"eikon://skills/{name}",
+        name=f"EIKON skill: {name}",
+        title=title,
+        description=description,
+        mime_type="text/markdown",
+    )(skill_resource)
+
+    def skill_prompt() -> list[dict[str, Any]]:
+        return [
+            {
+                "role": "user",
+                "content": (
+                    f"Apply the EIKON LogicBuilder workflow skill `{name}` "
+                    "while using the MCP tools.\n\n" + markdown
+                ),
+            }
+        ]
+
+    skill_prompt.__name__ = f"eikon_{name.replace('-', '_')}_prompt"
+    skill_prompt.__doc__ = description
+    mcp.prompt(name=name, title=title, description=description)(skill_prompt)
+
+
+for _skill in _SKILLS:
+    _register_skill(_skill)
+del _skill
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -652,7 +807,7 @@ class GraphicPropertyUpdate(BaseModel):
 
 @mcp.tool(annotations=READ_ONLY)
 def eikon_status() -> dict[str, Any]:
-    """Return EIKON/API status: active file, counts, undo/redo sizes, and mode."""
+    """Return EIKON/API status: version, capabilities, active file, counts, undo/redo sizes, and mode."""
     return _json("GET", "/v1/status")
 
 
@@ -2272,7 +2427,7 @@ def eikon_create_group(
     ] = None,
     scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Create a regular or certified group from selected items."""
+    """Create a regular or certified group from items (certified requires runtime support)."""
     if not items:
         raise ToolError("Provide at least one item to group")
     if regulations is not None and group_type != "certified":
@@ -2301,7 +2456,7 @@ def eikon_ungroup(
     ] = "regular",
     scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Remove regular, certified, or all groups intersecting selected items."""
+    """Remove regular, certified, or all groups intersecting items (certified requires runtime support)."""
     if not items:
         raise ToolError("Provide at least one item to ungroup")
     return _json(
@@ -2326,7 +2481,7 @@ def eikon_update_certified_group(
     ],
     scope: LogicScope = "root",
 ) -> dict[str, Any]:
-    """Replace certification metadata on one certified group."""
+    """Replace certification metadata on one certified group (requires runtime support)."""
     if not items:
         raise ToolError("Provide at least one item")
     return _json(
